@@ -633,14 +633,32 @@ void calibrateSensors() {
 }
 
 // ==========================================
-// Core 0: Deterministic Flight Control Task (250.0 Hz)
+// Core 0: Deterministic Flight Control Task (250.0 Hz via High-Resolution Hardware Timer)
 // ==========================================
+void IRAM_ATTR onFlightTimerISR(void *arg) {
+  BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+  vTaskNotifyGiveFromISR(FlightTaskHandle, &xHigherPriorityTaskWoken);
+  if (xHigherPriorityTaskWoken) {
+    portYIELD_FROM_ISR();
+  }
+}
+
 void FlightControl_Task(void *pvParameters) {
   // Subscribe Core 0 Flight Loop to ESP32 Hardware Task Watchdog Timer
   esp_task_wdt_add(NULL);
 
-  TickType_t xLastWakeTime = xTaskGetTickCount();
-  const TickType_t xFrequency = pdMS_TO_TICKS(4); // Exact 4.00 ms = 250.0 Hz
+  // Start a microsecond-accurate 4000 us (250.0 Hz) hardware timer on ESP32
+  const esp_timer_create_args_t timerArgs = {
+    .callback = &onFlightTimerISR,
+    .arg = NULL,
+    .dispatch_method = ESP_TIMER_TASK,
+    .name = "fc_250hz_timer",
+    .skip_unhandled_events = true
+  };
+  esp_timer_handle_t flightTimer;
+  esp_timer_create(&timerArgs, &flightTimer);
+  esp_timer_start_periodic(flightTimer, 4000); // Exact 4000 us = 250.00 Hz
+
   int64_t taskPrevMicros = esp_timer_get_time();
 
   int baroCounter = 0;
@@ -652,7 +670,8 @@ void FlightControl_Task(void *pvParameters) {
   bool motorsSaturated = false;
 
   for (;;) {
-    vTaskDelayUntil(&xLastWakeTime, xFrequency);
+    // Wait for exact 4000 us hardware timer notification
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
     esp_task_wdt_reset();
 
     // Handle Yaw & Ground-Altitude Zeroing requested from Core 1 ('z')
@@ -671,7 +690,6 @@ void FlightControl_Task(void *pvParameters) {
       kfAlt.reset();
       kfYaw = 0.0f;
       zeroSensorsRequest = false;
-      xLastWakeTime = xTaskGetTickCount();
       taskPrevMicros = esp_timer_get_time();
       continue;
     }
