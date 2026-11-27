@@ -133,10 +133,10 @@ struct KalmanAltitude {
   float v = 0.0f;    // Vertical Velocity (m/s)
   float P[2][2] = {{0.05f, 0.0f}, {0.0f, 0.05f}};
 
-  // Balanced process and measurement covariance to track real lifts
-  // without accelerometer braking overshoot when placed back on the table
-  float Q_accel = 0.045f;
-  float R_baro  = 0.035f;
+  // Lower Q_accel + strong barometer authority so table touch impacts or tilt
+  // deceleration spikes never drive altitude negative!
+  float Q_accel = 0.015f;
+  float R_baro  = 0.025f;
 
   void reset() {
     z = 0.0f;
@@ -148,8 +148,8 @@ struct KalmanAltitude {
   void predict(float accel_z, float dt) {
     z += v * dt + 0.5f * accel_z * dt * dt;
     v += accel_z * dt;
-    // Slight velocity drag prevents unbounded integration during fast table impacts
-    v *= 0.992f;
+    // Velocity damping prevents accelerometer double-integration drift during hand lifts
+    v *= 0.965f;
 
     float dt2 = dt * dt;
     float dt3 = dt2 * dt;
@@ -562,13 +562,28 @@ void FlightControl_Task(void *pvParameters) {
               }
             }
 
+            // Physical Ground-Table Floor Constraint & Baseline Tracking:
+            // The table is the physical 0.00 m reference floor.
+            if (baro_lpf < 0.0f && isStill) {
+              groundPressure_hPa = 0.80f * groundPressure_hPa + 0.20f * p_hPa;
+              baro_lpf = 0.0f;
+            } else if (isFlatAndStill && tableRestCounter > 35 && baro_lpf < 0.35f) {
+              groundPressure_hPa = 0.85f * groundPressure_hPa + 0.15f * p_hPa;
+              baro_lpf *= 0.70f;
+              if (fabs(baro_lpf) < 0.05f) baro_lpf = 0.0f;
+            }
+            if (baro_lpf < 0.0f) baro_lpf = 0.0f;
+
             kfAlt.update(baro_lpf);
 
-            // Prevent negative table-rest altitude accumulation
-            if (isFlatAndStill && tableRestCounter > 60 && kfAlt.z < 0.05f && kfAlt.z > -0.80f) {
-              kfAlt.z *= 0.80f;
+            if (kfAlt.z < 0.0f) {
+              kfAlt.z = 0.0f;
+              if (kfAlt.v < 0.0f) kfAlt.v = 0.0f;
+            }
+            if (isFlatAndStill && tableRestCounter > 35 && kfAlt.z < 0.25f) {
+              kfAlt.z *= 0.75f;
               kfAlt.v = 0.0f;
-              if (fabs(kfAlt.z) < 0.03f) kfAlt.z = 0.0f;
+              if (kfAlt.z < 0.04f) kfAlt.z = 0.0f;
             }
           }
         }
@@ -779,7 +794,12 @@ void setup() {
 // ==========================================
 // Core 1: Serial Command Parser & Telemetry
 // ==========================================
-void processSerialCommand(char c) {
+// Supports both single-key commands ('z', 'a', 'd', 'm', '+', '-')
+// and PS4 / RC Controller streaming packets: "C,<thr_us>,<roll_deg>,<pitch_deg>,<yaw_dps>\n"
+char cmdBuffer[64];
+int cmdBufIdx = 0;
+
+void processSingleCharCommand(char c) {
   if (c == 'z' || c == 'Z') {
     zeroSensorsRequest = true;
     return;
@@ -796,6 +816,9 @@ void processSerialCommand(char c) {
     } else if (c == 'd' || c == 'D') {
       sharedState.armed = false;
       sharedState.baseThrottleUs = PWM_DISARM_US;
+      sharedState.targetRollDeg = 0.0f;
+      sharedState.targetPitchDeg = 0.0f;
+      sharedState.targetYawRateDps = 0.0f;
       digitalWrite(LED_STATUS_PIN, LOW);
     } else if (c == 'm' || c == 'M') {
       if (sharedState.mode == MODE_STABILIZE) {
@@ -817,11 +840,50 @@ void processSerialCommand(char c) {
   }
 }
 
-void loop() {
-  while (Serial.available() > 0) {
-    char c = Serial.read();
-    processSerialCommand(c);
+void processControlLine(const char *line) {
+  if (line[0] == 'C' && line[1] == ',') {
+    int thr = PWM_IDLE_US;
+    float rDeg = 0.0f, pDeg = 0.0f, yDps = 0.0f;
+    if (sscanf(line + 2, "%d,%f,%f,%f", &thr, &rDeg, &pDeg, &yDps) == 4) {
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+        if (sharedState.armed) {
+          sharedState.baseThrottleUs   = constrain(thr, PWM_IDLE_US, 1850);
+        }
+        sharedState.targetRollDeg    = constrain(rDeg, -30.0f, 30.0f);
+        sharedState.targetPitchDeg   = constrain(pDeg, -30.0f, 30.0f);
+        sharedState.targetYawRateDps = constrain(yDps, -150.0f, 150.0f);
+        xSemaphoreGive(stateMutex);
+      }
+    }
+  } else if (strlen(line) == 1) {
+    processSingleCharCommand(line[0]);
   }
+}
+
+void pollSerialCommands() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    // Immediate single-character shortcut when buffer is empty and not starting a 'C,' packet
+    if (cmdBufIdx == 0 && c != 'C' && c != '\n' && c != '\r') {
+      processSingleCharCommand(c);
+      continue;
+    }
+    if (c == '\n' || c == '\r') {
+      if (cmdBufIdx > 0) {
+        cmdBuffer[cmdBufIdx] = '\0';
+        processControlLine(cmdBuffer);
+        cmdBufIdx = 0;
+      }
+    } else if (cmdBufIdx < (int)sizeof(cmdBuffer) - 1) {
+      cmdBuffer[cmdBufIdx++] = c;
+    } else {
+      cmdBufIdx = 0;
+    }
+  }
+}
+
+void loop() {
+  pollSerialCommands();
 
   DroneState local;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
