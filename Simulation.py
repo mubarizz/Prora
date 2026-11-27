@@ -123,17 +123,26 @@ class PS4ControllerManager:
             self.roll_cmd = rx * 25.0    # deg
             self.pitch_cmd = ry * 25.0   # deg
 
-            # Mode 2 Throttle: Left Stick Up increases throttle cleanly from 1100..1750 us
-            # When centered (spring-loaded PS4 stick at 0.0), holds hover/idle baseline or adjusts smoothly
+            # Also support R2 Trigger (Axis 5 on macOS SDL2) as progressive throttle
+            r2_norm = 0.0
+            if num_axes > 5:
+                r2_raw = self.joy.get_axis(5)  # -1.0 released .. +1.0 full press
+                r2_norm = max(0.0, (r2_raw + 1.0) * 0.5)
+
+            stick_thr = max(0.0, ly)
+            thr_cmd = max(stick_thr, r2_norm)
+
             if armed:
-                # Map Left Stick Y (-1..+1) -> 1100..1750 us (with center 0.0 -> 1300 us, or pull down to 1100 us)
-                if ly >= 0.0:
-                    self.thr_us = int(1250 + ly * 500)
+                if ly < -0.15 and r2_norm < 0.05:
+                    self.thr_us = 1100
                 else:
-                    self.thr_us = int(1250 + ly * 150)
-                self.thr_us = max(1100, min(1750, self.thr_us))
+                    self.thr_us = int(1220 + thr_cmd * 580)
+                self.thr_us = max(1100, min(1800, self.thr_us))
             else:
-                self.thr_us = 1000
+                if thr_cmd > 0.02:
+                    self.thr_us = int(1000 + thr_cmd * 750)
+                else:
+                    self.thr_us = 1000
 
             if ser:
                 pkt = f"C,{self.thr_us},{self.roll_cmd:.1f},{self.pitch_cmd:.1f},{self.yaw_cmd:.1f}\n"

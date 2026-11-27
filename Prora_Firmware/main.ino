@@ -631,7 +631,11 @@ void FlightControl_Task(void *pvParameters) {
           effectiveThrottle = constrain(baseThr + (int)altAdjust, PWM_IDLE_US, 1800);
         }
 
-        if (effectiveThrottle > PWM_MIN_FLY_US) {
+        // Check if pilot is actively deflecting Roll/Pitch/Yaw sticks (Airmode bench/flight authority)
+        bool pilotStickActive = (fabs(cmdRollDeg) > 0.5f || fabs(cmdPitchDeg) > 0.5f || fabs(cmdYawRateDps) > 2.0f);
+
+        if (effectiveThrottle > PWM_MIN_FLY_US || pilotStickActive) {
+          int mixThrottle = max(effectiveThrottle, 1200);
           float desiredRollRate  = constrain((cmdRollDeg  - rollEst)  * angleRollKp,  -250.0f, 250.0f);
           float desiredPitchRate = constrain((cmdPitchDeg - pitchEst) * anglePitchKp, -250.0f, 250.0f);
 
@@ -639,10 +643,10 @@ void FlightControl_Task(void *pvParameters) {
           float pitchOut = pidRatePitch.compute(desiredPitchRate, gy, dt);
           float yawOut   = pidRateYaw.compute(cmdYawRateDps,      gz, dt);
 
-          mFL = constrain((int)(effectiveThrottle + pitchOut + rollOut - yawOut), PWM_IDLE_US, PWM_MAX_US);
-          mFR = constrain((int)(effectiveThrottle + pitchOut - rollOut + yawOut), PWM_IDLE_US, PWM_MAX_US);
-          mRR = constrain((int)(effectiveThrottle - pitchOut - rollOut - yawOut), PWM_IDLE_US, PWM_MAX_US);
-          mRL = constrain((int)(effectiveThrottle - pitchOut + rollOut + yawOut), PWM_IDLE_US, PWM_MAX_US);
+          mFL = constrain((int)(mixThrottle + pitchOut + rollOut - yawOut), PWM_IDLE_US, PWM_MAX_US);
+          mFR = constrain((int)(mixThrottle + pitchOut - rollOut + yawOut), PWM_IDLE_US, PWM_MAX_US);
+          mRR = constrain((int)(mixThrottle - pitchOut - rollOut - yawOut), PWM_IDLE_US, PWM_MAX_US);
+          mRL = constrain((int)(mixThrottle - pitchOut + rollOut + yawOut), PWM_IDLE_US, PWM_MAX_US);
         } else {
           pidRateRoll.reset();
           pidRatePitch.reset();
@@ -651,14 +655,36 @@ void FlightControl_Task(void *pvParameters) {
           mFL = mFR = mRR = mRL = PWM_IDLE_US;
         }
       } else {
+        // Bench / Disarmed Stick & Tilt Preview:
+        // Keep physical ESC pins locked at 1000 us for safety, while computing
+        // live P+D mixer preview in telemetry when sticks are moved!
         pidRateRoll.reset();
         pidRatePitch.reset();
         pidRateYaw.reset();
         pidAltHold.reset();
-        mFL = mFR = mRR = mRL = PWM_DISARM_US;
+
+        bool pilotStickActive = (fabs(cmdRollDeg) > 0.5f || fabs(cmdPitchDeg) > 0.5f || fabs(cmdYawRateDps) > 2.0f || baseThr > 1020);
+        if (pilotStickActive) {
+          int previewThr = max(baseThr, 1250);
+          float rollPreview  = (cmdRollDeg  - rollEst)  * angleRollKp * pidRateRoll.kp;
+          float pitchPreview = (cmdPitchDeg - pitchEst) * anglePitchKp * pidRatePitch.kp;
+          float yawPreview   = (cmdYawRateDps - gz)     * pidRateYaw.kp;
+
+          mFL = constrain((int)(previewThr + pitchPreview + rollPreview - yawPreview), PWM_DISARM_US, PWM_MAX_US);
+          mFR = constrain((int)(previewThr + pitchPreview - rollPreview + yawPreview), PWM_DISARM_US, PWM_MAX_US);
+          mRR = constrain((int)(previewThr - pitchPreview - rollPreview - yawPreview), PWM_DISARM_US, PWM_MAX_US);
+          mRL = constrain((int)(previewThr - pitchPreview + rollPreview + yawPreview), PWM_DISARM_US, PWM_MAX_US);
+        } else {
+          mFL = mFR = mRR = mRL = PWM_DISARM_US;
+        }
       }
 
-      writeMotorsPWM(mFL, mFR, mRR, mRL);
+      // Physical ESC hardware pins ONLY spin when armed!
+      if (isArmed) {
+        writeMotorsPWM(mFL, mFR, mRR, mRL);
+      } else {
+        writeMotorsPWM(PWM_DISARM_US, PWM_DISARM_US, PWM_DISARM_US, PWM_DISARM_US);
+      }
 
       // 8. Publish Telemetry State to Core 1
       if (xSemaphoreTake(stateMutex, 0) == pdTRUE) {
@@ -842,12 +868,14 @@ void processSingleCharCommand(char c) {
 
 void processControlLine(const char *line) {
   if (line[0] == 'C' && line[1] == ',') {
-    int thr = PWM_IDLE_US;
+    int thr = PWM_DISARM_US;
     float rDeg = 0.0f, pDeg = 0.0f, yDps = 0.0f;
     if (sscanf(line + 2, "%d,%f,%f,%f", &thr, &rDeg, &pDeg, &yDps) == 4) {
-      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
         if (sharedState.armed) {
-          sharedState.baseThrottleUs   = constrain(thr, PWM_IDLE_US, 1850);
+          sharedState.baseThrottleUs = constrain(thr, PWM_IDLE_US, 1850);
+        } else {
+          sharedState.baseThrottleUs = constrain(thr, PWM_DISARM_US, 1850);
         }
         sharedState.targetRollDeg    = constrain(rDeg, -30.0f, 30.0f);
         sharedState.targetPitchDeg   = constrain(pDeg, -30.0f, 30.0f);
