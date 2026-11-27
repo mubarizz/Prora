@@ -1,8 +1,7 @@
 #include <Arduino.h>
 #include <Wire.h>
-#include <Adafruit_Sensor.h>
-#include <Adafruit_BME280.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
 
 // ============================================================================
 // Prora Flight Controller — Flight-Hardened Dual-Core Firmware (ESP32 @ 250 Hz)
@@ -78,8 +77,103 @@ enum SafetyFlags : uint8_t {
 };
 
 uint8_t activeImuAddr = IMU_ADDR;
-Adafruit_BME280 bme;
+uint8_t activeBaroAddr = 0x77;
 bool baroAvailable = false;
+
+// ==========================================
+// 0. Fast Non-Blocking Direct-Register BME280/BMP280 Driver (~160 us burst)
+// ==========================================
+struct FastBME280 {
+  uint16_t dig_T1 = 0; int16_t dig_T2 = 0, dig_T3 = 0;
+  uint16_t dig_P1 = 0; int16_t dig_P2 = 0, dig_P3 = 0, dig_P4 = 0, dig_P5 = 0;
+  int16_t  dig_P6 = 0, dig_P7 = 0, dig_P8 = 0, dig_P9 = 0;
+  int32_t  t_fine = 0;
+  uint8_t  addr = 0x77;
+
+  uint16_t read16LE(uint8_t reg) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    Wire.endTransmission(false);
+    Wire.requestFrom(addr, (uint8_t)2);
+    uint8_t lsb = Wire.read();
+    uint8_t msb = Wire.read();
+    return (uint16_t)((msb << 8) | lsb);
+  }
+
+  bool begin(uint8_t i2cAddr) {
+    addr = i2cAddr;
+    Wire.beginTransmission(addr);
+    Wire.write(0xD0); // CHIP_ID register
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom(addr, (uint8_t)1) < 1) return false;
+    uint8_t chipId = Wire.read();
+    if (chipId != 0x60 && chipId != 0x58) return false; // 0x60=BME280, 0x58=BMP280
+
+    dig_T1 = read16LE(0x88);
+    dig_T2 = (int16_t)read16LE(0x8A);
+    dig_T3 = (int16_t)read16LE(0x8C);
+    dig_P1 = read16LE(0x8E);
+    dig_P2 = (int16_t)read16LE(0x90);
+    dig_P3 = (int16_t)read16LE(0x92);
+    dig_P4 = (int16_t)read16LE(0x94);
+    dig_P5 = (int16_t)read16LE(0x96);
+    dig_P6 = (int16_t)read16LE(0x98);
+    dig_P7 = (int16_t)read16LE(0x9A);
+    dig_P8 = (int16_t)read16LE(0x9C);
+    dig_P9 = (int16_t)read16LE(0x9E);
+
+    // Humidity oversampling = 0 (skip)
+    Wire.beginTransmission(addr);
+    Wire.write(0xF2);
+    Wire.write(0x00);
+    Wire.endTransmission();
+
+    // Config (0xF5): standby 0.5ms (000), IIR filter x4 (010) -> 0x08
+    Wire.beginTransmission(addr);
+    Wire.write(0xF5);
+    Wire.write(0x08);
+    Wire.endTransmission();
+
+    // Ctrl_meas (0xF4): temp x1 (001), press x8 (100), normal mode (11) -> 0x33
+    Wire.beginTransmission(addr);
+    Wire.write(0xF4);
+    Wire.write(0x33);
+    Wire.endTransmission();
+    return true;
+  }
+
+  // Single 6-byte I2C burst read (0xF7..0xFC) in ~160 us at 400 kHz
+  float readPressureHPa() {
+    Wire.beginTransmission(addr);
+    Wire.write(0xF7);
+    if (Wire.endTransmission(false) != 0) return -1.0f;
+    if (Wire.requestFrom(addr, (uint8_t)6) < 6) return -1.0f;
+
+    int32_t adc_P = ((int32_t)Wire.read() << 12) | ((int32_t)Wire.read() << 4) | (Wire.read() >> 4);
+    int32_t adc_T = ((int32_t)Wire.read() << 12) | ((int32_t)Wire.read() << 4) | (Wire.read() >> 4);
+
+    if (adc_P == 0x80000 || adc_T == 0x80000) return -1.0f;
+
+    int32_t var1_t = ((((adc_T >> 3) - ((int32_t)dig_T1 << 1))) * ((int32_t)dig_T2)) >> 11;
+    int32_t var2_t = (((((adc_T >> 4) - ((int32_t)dig_T1)) * ((adc_T >> 4) - ((int32_t)dig_T1))) >> 12) * ((int32_t)dig_T3)) >> 14;
+    t_fine = var1_t + var2_t;
+
+    int64_t var1 = ((int64_t)t_fine) - 128000;
+    int64_t var2 = var1 * var1 * (int64_t)dig_P6;
+    var2 = var2 + ((var1 * (int64_t)dig_P5) << 17);
+    var2 = var2 + (((int64_t)dig_P4) << 35);
+    var1 = ((var1 * var1 * (int64_t)dig_P3) >> 8) + ((var1 * (int64_t)dig_P2) << 12);
+    var1 = (((((int64_t)1) << 47) + var1)) * ((int64_t)dig_P1) >> 33;
+    if (var1 == 0) return -1.0f;
+
+    int64_t p = 1048576 - adc_P;
+    p = (((p << 31) - var2) * 3125) / var1;
+    var1 = (((int64_t)dig_P9) * (p >> 13) * (p >> 13)) >> 25;
+    var2 = (((int64_t)dig_P8) * p) >> 19;
+    p = ((p + var1 + var2) >> 8) + (((int64_t)dig_P7) << 4);
+    return (float)p / 25600.0f; // Convert Pa*256 to hPa
+  }
+} fastBaro;
 
 // --- Calibrated Sensor Parameters ---
 float accOffsetX = 0.0f, accOffsetY = 0.0f, accOffsetZ = 0.0f;
@@ -465,7 +559,7 @@ void calibrateSensors() {
   if (baroAvailable) {
     Serial.println("\n[CALIBRATION] Warming up BME280 (2 seconds)... Keep ESP32 flat and still.");
     for (int i = 0; i < 100; i++) {
-      bme.readPressure();
+      fastBaro.readPressureHPa();
       delay(20);
     }
   } else {
@@ -509,7 +603,7 @@ void calibrateSensors() {
     double pSum = 0.0;
     int valid = 0;
     for (int i = 0; i < 100; i++) {
-      float p = bme.readPressure() / 100.0f;
+      float p = fastBaro.readPressureHPa();
       if (p > 300.0f && p < 1200.0f) {
         pSum += p;
         valid++;
@@ -517,7 +611,6 @@ void calibrateSensors() {
       delay(10);
     }
     if (valid > 0) groundPressure_hPa = (float)(pSum / valid);
-    latestRawPressure_hPa = groundPressure_hPa;
     Serial.printf("[CALIBRATION] Ready! Hardened 250 Hz Flight Task Active. Ground Pressure: %.2f hPa\n",
                   groundPressure_hPa);
   } else {
@@ -548,8 +641,9 @@ void FlightControl_Task(void *pvParameters) {
 
   TickType_t xLastWakeTime = xTaskGetTickCount();
   const TickType_t xFrequency = pdMS_TO_TICKS(4); // Exact 4.00 ms = 250.0 Hz
-  unsigned long taskPrevMicros = micros();
+  int64_t taskPrevMicros = esp_timer_get_time();
 
+  int baroCounter = 0;
   int stillCounter = 0;
   int tableRestCounter = 0;
   int consecutiveI2CFailures = 0;
@@ -563,10 +657,12 @@ void FlightControl_Task(void *pvParameters) {
 
     // Handle Yaw & Ground-Altitude Zeroing requested from Core 1 ('z')
     if (zeroSensorsRequest) {
-      float p = latestRawPressure_hPa;
-      if (p > 300.0f && p < 1200.0f) {
-        groundPressure_hPa = p;
-        lastPressure_hPa = p;
+      if (baroAvailable) {
+        float p = fastBaro.readPressureHPa();
+        if (p > 300.0f && p < 1200.0f) {
+          groundPressure_hPa = p;
+          lastPressure_hPa = p;
+        }
       }
       for (int i = 0; i < 7; i++) baroWindow[i] = 0.0f;
       baro_lpf = 0.0f;
@@ -576,12 +672,12 @@ void FlightControl_Task(void *pvParameters) {
       kfYaw = 0.0f;
       zeroSensorsRequest = false;
       xLastWakeTime = xTaskGetTickCount();
-      taskPrevMicros = micros();
+      taskPrevMicros = esp_timer_get_time();
       continue;
     }
 
-    unsigned long currentMicros = micros();
-    float dt = (currentMicros - taskPrevMicros) / 1000000.0f;
+    int64_t currentMicros = esp_timer_get_time();
+    float dt = (float)(currentMicros - taskPrevMicros) / 1000000.0f;
     taskPrevMicros = currentMicros;
     if (dt <= 0.0005f || dt > 0.05f) dt = 0.004f;
 
@@ -590,41 +686,34 @@ void FlightControl_Task(void *pvParameters) {
       smoothedHz = 0.96f * smoothedHz + 0.04f * instHz;
     }
 
-    // 1. Read IMU via 400 kHz I2C (protected by short I2C mutex)
+    // 1. Read IMU via 400 kHz I2C (Core 0 owns I2C exclusively during flight!)
     bool imuReadOk = false;
     int16_t rawAX = 0, rawAY = 0, rawAZ = 0;
     int16_t rawGX = 0, rawGY = 0, rawGZ = 0;
 
-    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
-      Wire.beginTransmission(activeImuAddr);
-      Wire.write(REG_ACCEL_XOUT);
-      if (Wire.endTransmission(false) == 0) {
-        uint8_t got = Wire.requestFrom(activeImuAddr, (uint8_t)14);
-        if (got >= 14) {
-          rawAX = (Wire.read() << 8) | Wire.read();
-          rawAY = (Wire.read() << 8) | Wire.read();
-          rawAZ = (Wire.read() << 8) | Wire.read();
-          Wire.read(); Wire.read();
-          rawGX = (Wire.read() << 8) | Wire.read();
-          rawGY = (Wire.read() << 8) | Wire.read();
-          rawGZ = (Wire.read() << 8) | Wire.read();
-          imuReadOk = true;
-        }
+    Wire.beginTransmission(activeImuAddr);
+    Wire.write(REG_ACCEL_XOUT);
+    if (Wire.endTransmission(false) == 0) {
+      uint8_t got = Wire.requestFrom(activeImuAddr, (uint8_t)14);
+      if (got >= 14) {
+        rawAX = (Wire.read() << 8) | Wire.read();
+        rawAY = (Wire.read() << 8) | Wire.read();
+        rawAZ = (Wire.read() << 8) | Wire.read();
+        Wire.read(); Wire.read();
+        rawGX = (Wire.read() << 8) | Wire.read();
+        rawGY = (Wire.read() << 8) | Wire.read();
+        rawGZ = (Wire.read() << 8) | Wire.read();
+        imuReadOk = true;
       }
-      xSemaphoreGive(i2cMutex);
     }
 
     if (!imuReadOk) {
       consecutiveI2CFailures++;
       if (consecutiveI2CFailures >= 3) {
-        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-          recoverI2CBus();
-          xSemaphoreGive(i2cMutex);
-        }
+        recoverI2CBus();
         if (xSemaphoreTake(stateMutex, 0) == pdTRUE) {
           sharedState.i2cErrorCount++;
           sharedState.safetyFlags |= FLT_I2C_RECOVERY;
-          // Emergency disarm if IMU bus fails for > 25 ticks (100 ms)
           if (consecutiveI2CFailures > 25 && sharedState.armed) {
             sharedState.armed = false;
             sharedState.safetyFlags |= FLT_FAILSAFE_DISARM;
@@ -722,40 +811,43 @@ void FlightControl_Task(void *pvParameters) {
     // 4. Altitude Kalman Prediction (250 Hz)
     kfAlt.predict(az_input, dt);
 
-    // 5. Non-Blocking Barometer Fusion Update (fed at 50 Hz from Core 1)
-    if (baroAvailable && newBaroSampleReady) {
-      newBaroSampleReady = false;
-      float p_hPa = latestRawPressure_hPa;
-      if (p_hPa > 300.0f && p_hPa < 1200.0f) {
-        lastPressure_hPa = p_hPa;
-        float rawAlt = readRelativeBaroMeters(p_hPa);
+    // 5. Fast 160-us Burst Barometer Update (50 Hz on Core 0 — zero cross-core I2C contention!)
+    if (baroAvailable) {
+      baroCounter++;
+      if (baroCounter >= 5) {
+        baroCounter = 0;
+        float p_hPa = fastBaro.readPressureHPa();
+        if (p_hPa > 300.0f && p_hPa < 1200.0f) {
+          lastPressure_hPa = p_hPa;
+          float rawAlt = readRelativeBaroMeters(p_hPa);
 
-        baroWindow[baroWinIdx] = rawAlt;
-        baroWinIdx = (baroWinIdx + 1) % 7;
-        float medAlt = median7(baroWindow);
+          baroWindow[baroWinIdx] = rawAlt;
+          baroWinIdx = (baroWinIdx + 1) % 7;
+          float medAlt = median7(baroWindow);
 
-        baro_lpf = 0.72f * baro_lpf + 0.28f * medAlt;
+          baro_lpf = 0.72f * baro_lpf + 0.28f * medAlt;
 
-        if (baro_lpf < 0.0f && isStill) {
-          groundPressure_hPa = 0.80f * groundPressure_hPa + 0.20f * p_hPa;
-          baro_lpf = 0.0f;
-        } else if (isFlatAndStill && tableRestCounter > 35 && baro_lpf < 0.35f) {
-          groundPressure_hPa = 0.85f * groundPressure_hPa + 0.15f * p_hPa;
-          baro_lpf *= 0.70f;
-          if (fabs(baro_lpf) < 0.05f) baro_lpf = 0.0f;
-        }
-        if (baro_lpf < 0.0f) baro_lpf = 0.0f;
+          if (baro_lpf < 0.0f && isStill) {
+            groundPressure_hPa = 0.80f * groundPressure_hPa + 0.20f * p_hPa;
+            baro_lpf = 0.0f;
+          } else if (isFlatAndStill && tableRestCounter > 35 && baro_lpf < 0.35f) {
+            groundPressure_hPa = 0.85f * groundPressure_hPa + 0.15f * p_hPa;
+            baro_lpf *= 0.70f;
+            if (fabs(baro_lpf) < 0.05f) baro_lpf = 0.0f;
+          }
+          if (baro_lpf < 0.0f) baro_lpf = 0.0f;
 
-        kfAlt.update(baro_lpf);
+          kfAlt.update(baro_lpf);
 
-        if (kfAlt.z < 0.0f) {
-          kfAlt.z = 0.0f;
-          if (kfAlt.v < 0.0f) kfAlt.v = 0.0f;
-        }
-        if (isFlatAndStill && tableRestCounter > 35 && kfAlt.z < 0.25f) {
-          kfAlt.z *= 0.75f;
-          kfAlt.v = 0.0f;
-          if (kfAlt.z < 0.04f) kfAlt.z = 0.0f;
+          if (kfAlt.z < 0.0f) {
+            kfAlt.z = 0.0f;
+            if (kfAlt.v < 0.0f) kfAlt.v = 0.0f;
+          }
+          if (isFlatAndStill && tableRestCounter > 35 && kfAlt.z < 0.25f) {
+            kfAlt.z *= 0.75f;
+            kfAlt.v = 0.0f;
+            if (kfAlt.z < 0.04f) kfAlt.z = 0.0f;
+          }
         }
       }
     }
@@ -990,24 +1082,17 @@ void setup() {
   configureIMUHardwareFilter(activeImuAddr);
   Serial.printf("[IMU] Initialized at 0x%02X (DLPF 44Hz, 2-Stage Gyro LPF, +/-250dps, +/-2g)\n", activeImuAddr);
 
-  if (bme.begin(0x76, &Wire)) {
+  if (fastBaro.begin(0x76)) {
     baroAvailable = true;
-    Serial.println("[BARO] BME280 initialized at 0x76");
-  } else if (bme.begin(0x77, &Wire)) {
+    activeBaroAddr = 0x76;
+    Serial.println("[BARO] FastBME280 initialized at 0x76 (160us Burst Mode)");
+  } else if (fastBaro.begin(0x77)) {
     baroAvailable = true;
-    Serial.println("[BARO] BME280 initialized at 0x77");
+    activeBaroAddr = 0x77;
+    Serial.println("[BARO] FastBME280 initialized at 0x77 (160us Burst Mode)");
   } else {
     baroAvailable = false;
     Serial.println("[WARN] BME280 not detected on 0x76/0x77!");
-  }
-
-  if (baroAvailable) {
-    bme.setSampling(Adafruit_BME280::MODE_NORMAL,
-                    Adafruit_BME280::SAMPLING_X1,
-                    Adafruit_BME280::SAMPLING_X8,
-                    Adafruit_BME280::SAMPLING_NONE,
-                    Adafruit_BME280::FILTER_X4,
-                    Adafruit_BME280::STANDBY_MS_0_5);
   }
 
   calibrateSensors();
@@ -1171,20 +1256,6 @@ void pollSerialCommands() {
 
 void loop() {
   pollSerialCommands();
-
-  // Decoupled 50 Hz Barometer Read on Core 1 so Core 0 never drops below 250.0 Hz
-  unsigned long nowMs = millis();
-  if (baroAvailable && (nowMs - lastBaroPollMs >= 20)) {
-    lastBaroPollMs = nowMs;
-    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
-      float p = bme.readPressure() / 100.0f;
-      xSemaphoreGive(i2cMutex);
-      if (p > 300.0f && p < 1200.0f) {
-        latestRawPressure_hPa = p;
-        newBaroSampleReady = true;
-      }
-    }
-  }
 
   DroneState local;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
