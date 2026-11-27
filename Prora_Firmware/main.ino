@@ -61,7 +61,8 @@
 // Flight Modes
 enum FlightMode : uint8_t {
   MODE_STABILIZE = 0, // Cascaded Angle + Rate stabilization
-  MODE_ALT_HOLD  = 1  // Cascaded Angle + Rate + Barometer/IMU Altitude Hold
+  MODE_ALT_HOLD  = 1, // Cascaded Angle + Rate + Barometer/IMU Altitude Hold
+  MODE_RTH       = 2  // Autonomous Return-To-Home (Base Helipad) & Auto-Land
 };
 
 // Safety / Fault Status Bitmask (reported as 'Flt' in telemetry)
@@ -1209,6 +1210,18 @@ void processSingleCharCommand(char c) {
         sharedState.targetAltMeters = sharedState.alt_m;
         sharedState.altHoldBaseThrUs = constrain(sharedState.baseThrottleUs, 1200, 1650);
         pidAltHold.reset();
+      } else {
+        sharedState.mode = MODE_STABILIZE;
+      }
+    } else if (c == 'h' || c == 'H') {
+      // Toggle Autonomous Return-To-Home (RTH) Mode
+      if (sharedState.mode != MODE_RTH) {
+        sharedState.mode = MODE_RTH;
+        sharedState.armed = true;
+        sharedState.armTimestampMs = millis() - SOFT_RAMP_MS;
+        sharedState.lastRcPacketMs = millis();
+        sharedState.altHoldBaseThrUs = 1420;
+        digitalWrite(LED_STATUS_PIN, HIGH);
       } else {
         sharedState.mode = MODE_STABILIZE;
       }
