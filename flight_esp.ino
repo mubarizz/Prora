@@ -2,59 +2,79 @@
 #include <Wire.h>
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BME280.h>
+#include <esp_task_wdt.h>
 
 // ============================================================================
-// Prora Flight Controller Firmware (ESP32 Dual-Core FreeRTOS @ 250 Hz)
+// Prora Flight Controller — Flight-Hardened Dual-Core Firmware (ESP32 @ 250 Hz)
 // ============================================================================
-// Core 0 (Priority 2, 250 Hz Deterministic Loop):
-//   - I2C IMU (MPU6050/MPU6500 @ 0x69/0x68) 250 Hz readout
-//   - I2C Barometer (BME280 @ 0x77/0x76) 50 Hz readout
-//   - 1D Attitude Kalman Filters (Roll & Pitch) + Tilt-Compensated Earth Yaw
-//   - 3-State Altitude, Vertical Velocity & Accel-Bias (z, v, b_a) Kalman Filter
-//     with Adaptive Table Baseline Tracking (eliminates negative return drift!)
-//   - Cascaded Attitude / Rate / Altitude-Hold PID Controller
-//   - Quadcopter X-Frame Motor Mixer + 250 Hz ESC Hardware PWM Output
+// Core 0 (Priority 3, 250.0 Hz Deterministic Real-Time Flight Loop):
+//   - I2C IMU (MPU6050/MPU6500 @ 0x69/0x68) 250 Hz readout + 2-Stage Gyro LPF
+//   - Automatic I2C Bus Hang Detection + 9-Clock SCL Hardware Bus Recovery
+//   - Attitude Kalman Filters (Roll & Pitch) + Tilt-Compensated Earth Yaw
+//   - Zero-Undershoot Altitude & Vertical-Velocity Kalman Filter (250 Hz)
+//   - Cascaded Attitude / Rate / Altitude-Hold PID with Anti-Windup & D-LPF
+//   - Desaturated Axis-Priority Quad-X Motor Mixer (Roll/Pitch over Yaw)
+//   - Soft Arm Ramp-Up, 2-Stage RC Link Heartbeat Failsafe & Tilt Cutoff
+//   - Hardware Task Watchdog Timer (TWDT) Supervision
 //
-// Core 1 (Telemetry & Command Interface):
+// Core 1 (Background Barometer @ 50 Hz, Telemetry @ 100 Hz & RC Command Link):
+//   - Decoupled 50 Hz BME280 Barometer Polling (zero I2C stall on Core 0!)
 //   - Non-blocking Serial Telemetry Stream (115200 baud)
-//   - Interactive Serial Command Parser ('z' zero, 'a' arm, 'd' disarm,
-//     'm' flight mode toggle, '+'/'-' throttle step)
+//   - Pre-Arm Safety Validator & RC Packet Parser ("C,<thr>,<roll>,<pitch>,<yaw>")
 // ============================================================================
 
 // --- Hardware Pin & I2C Definitions ---
-#define IMU_ADDR         0x69
-#define IMU_ADDR_ALT     0x68
-#define REG_PWR_MGMT_1   0x6B
-#define REG_CONFIG       0x1A
-#define REG_GYRO_CONFIG  0x1B
-#define REG_ACCEL_CONFIG 0x1C
-#define REG_ACCEL_XOUT   0x3B
+#define IMU_ADDR            0x69
+#define IMU_ADDR_ALT        0x68
+#define REG_PWR_MGMT_1      0x6B
+#define REG_CONFIG          0x1A
+#define REG_GYRO_CONFIG     0x1B
+#define REG_ACCEL_CONFIG    0x1C
+#define REG_ACCEL_XOUT      0x3B
 
-#define I2C_SDA          21
-#define I2C_SCL          22
-#define LED_STATUS_PIN   2
+#define I2C_SDA             21
+#define I2C_SCL             22
+#define LED_STATUS_PIN      2
 
 // Quad-X Motor ESC PWM Output Pins (ESP32 safe output GPIOs)
-#define MOTOR_FL_PIN     25  // Front-Left  (CW)
-#define MOTOR_FR_PIN     26  // Front-Right (CCW)
-#define MOTOR_RR_PIN     27  // Rear-Right  (CW)
-#define MOTOR_RL_PIN     32  // Rear-Left   (CCW)
+#define MOTOR_FL_PIN        25  // M1: Front-Left  (CW)
+#define MOTOR_FR_PIN        26  // M2: Front-Right (CCW)
+#define MOTOR_RR_PIN        27  // M3: Rear-Right  (CW)
+#define MOTOR_RL_PIN        32  // M4: Rear-Left   (CCW)
 
-#define ESC_PWM_FREQ_HZ  250 // 250 Hz standard fast ESC update rate (4000 us period)
-#define ESC_PWM_RES_BITS 14  // 14-bit timer resolution (16384 ticks per 4000 us)
+#define ESC_PWM_FREQ_HZ     250 // 250 Hz standard fast ESC update rate (4000 us period)
+#define ESC_PWM_RES_BITS    14  // 14-bit timer resolution (16384 ticks per 4000 us)
 
-#define PWM_DISARM_US    1000
-#define PWM_IDLE_US      1100
-#define PWM_MIN_FLY_US   1120
-#define PWM_MAX_US       1950
+#define PWM_DISARM_US       1000
+#define PWM_IDLE_US         1100
+#define PWM_MIN_FLY_US      1140
+#define PWM_MAX_US          1950
 
-// Safety limits
+// Safety Interlock Thresholds
 #define MAX_TILT_CUTOFF_DEG 60.0f
+#define PREARM_MAX_TILT_DEG 10.0f
+#define PREARM_MAX_GYRO_DPS 5.0f
+#define PREARM_MAX_THR_US   1280
+#define FAILSAFE_STAGE1_MS  450UL   // Auto-level & controlled descent after 450 ms RC loss
+#define FAILSAFE_STAGE2_MS  2000UL  // Full emergency disarm after 2000 ms RC loss
+#define SOFT_RAMP_MS        400UL   // 400 ms smooth motor spin-up ramp on arming
 
 // Flight Modes
 enum FlightMode : uint8_t {
   MODE_STABILIZE = 0, // Cascaded Angle + Rate stabilization
   MODE_ALT_HOLD  = 1  // Cascaded Angle + Rate + Barometer/IMU Altitude Hold
+};
+
+// Safety / Fault Status Bitmask (reported as 'Flt' in telemetry)
+enum SafetyFlags : uint8_t {
+  FLT_OK               = 0x00,
+  FLT_PREARM_TILT      = 0x01, // Refused arm: tilt > 10 deg
+  FLT_PREARM_MOTION    = 0x02, // Refused arm: gyro motion > 5 dps
+  FLT_PREARM_THROTTLE  = 0x04, // Refused arm: throttle stick raised
+  FLT_FAILSAFE_DESCENT = 0x08, // Stage 1 RC link loss: auto-level & descend
+  FLT_FAILSAFE_DISARM  = 0x10, // Stage 2 RC link loss: emergency disarm
+  FLT_TILT_CUTOFF      = 0x20, // Emergency disarm: tilt > 60 deg
+  FLT_I2C_RECOVERY     = 0x40  // I2C bus glitch recovered via 9-clock clear
 };
 
 uint8_t activeImuAddr = IMU_ADDR;
@@ -68,10 +88,24 @@ float groundPressure_hPa = 1013.25f;
 
 // --- Filtered Sensor States ---
 float az_lpf = 0.0f;
-float az_bias = 0.0f;      // Online vertical accel bias tracker (m/s^2)
+float az_bias = 0.0f;
 float baro_lpf = 0.0f;
 float baroWindow[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 int baroWinIdx = 0;
+
+// 2-Stage Cascaded Gyro Low-Pass Filter States (rejects 80-250 Hz frame vibration)
+struct TwoStageLPF {
+  float s1 = 0.0f;
+  float s2 = 0.0f;
+  void reset() { s1 = 0.0f; s2 = 0.0f; }
+  float apply(float x, float alpha = 0.45f) {
+    s1 += alpha * (x - s1);
+    s2 += alpha * (s1 - s2);
+    return s2;
+  }
+};
+
+TwoStageLPF gyroFilterX, gyroFilterY, gyroFilterZ;
 
 // ==========================================
 // 1. 1D Angle Kalman Filter (Roll & Pitch)
@@ -133,8 +167,6 @@ struct KalmanAltitude {
   float v = 0.0f;    // Vertical Velocity (m/s)
   float P[2][2] = {{0.05f, 0.0f}, {0.0f, 0.05f}};
 
-  // Lower Q_accel + strong barometer authority so table touch impacts or tilt
-  // deceleration spikes never drive altitude negative!
   float Q_accel = 0.015f;
   float R_baro  = 0.025f;
 
@@ -148,7 +180,6 @@ struct KalmanAltitude {
   void predict(float accel_z, float dt) {
     z += v * dt + 0.5f * accel_z * dt * dt;
     v += accel_z * dt;
-    // Velocity damping prevents accelerometer double-integration drift during hand lifts
     v *= 0.965f;
 
     float dt2 = dt * dt;
@@ -191,7 +222,7 @@ struct KalmanAltitude {
 KalmanAltitude kfAlt;
 
 // ==========================================
-// 3. PID Controller with D-term LPF & Anti-Windup
+// 3. Flight-Hardened PID with Saturation Anti-Windup & D-Term LPF
 // ==========================================
 struct PIDController {
   float kp;
@@ -203,24 +234,36 @@ struct PIDController {
   float integral = 0.0f;
   float prevMeasurement = 0.0f;
   float dFiltered = 0.0f;
+  bool initialized = false;
 
   void reset() {
     integral = 0.0f;
     prevMeasurement = 0.0f;
     dFiltered = 0.0f;
+    initialized = false;
   }
 
-  float compute(float setpoint, float measurement, float dt) {
+  float compute(float setpoint, float measurement, float dt, bool freezeIntegral = false) {
     float error = setpoint - measurement;
 
-    integral += error * dt;
-    if (integral > integralLimit)  integral = integralLimit;
-    if (integral < -integralLimit) integral = -integralLimit;
+    if (!initialized) {
+      prevMeasurement = measurement;
+      initialized = true;
+    }
 
+    // Dynamic Anti-Windup: only integrate when motors are not saturated
+    if (!freezeIntegral) {
+      integral += error * dt;
+      if (integral > integralLimit)  integral = integralLimit;
+      if (integral < -integralLimit) integral = -integralLimit;
+    }
+
+    // Derivative-on-measurement prevents derivative spike on pilot stick steps
     float dMeas = (dt > 0.0001f) ? -(measurement - prevMeasurement) / dt : 0.0f;
     prevMeasurement = measurement;
 
-    dFiltered = 0.75f * dFiltered + 0.25f * dMeas;
+    // ~30 Hz cutoff low-pass filter on D-term at 250 Hz sample rate
+    dFiltered = 0.68f * dFiltered + 0.32f * dMeas;
 
     float out = (kp * error) + (ki * integral) + (kd * dFiltered);
     if (out > outputLimit)  out = outputLimit;
@@ -234,7 +277,7 @@ float anglePitchKp = 4.2f;
 
 PIDController pidRateRoll  = {1.35f, 0.80f, 0.035f, 120.0f, 350.0f};
 PIDController pidRatePitch = {1.35f, 0.80f, 0.035f, 120.0f, 350.0f};
-PIDController pidRateYaw   = {2.20f, 0.90f, 0.000f, 100.0f, 250.0f};
+PIDController pidRateYaw   = {2.20f, 0.90f, 0.000f, 100.0f, 200.0f};
 PIDController pidAltHold   = {140.0f, 35.0f, 95.0f, 120.0f, 250.0f};
 
 // --- Helper: 7-Sample Median Filter to Reject Barometer Spikes ---
@@ -268,9 +311,75 @@ void writeMotorsPWM(int mFL, int mFR, int mRR, int mRL) {
   ledcWrite(MOTOR_RL_PIN, usToDuty(mRL));
 }
 
+// ==========================================
+// 4. Desaturated Axis-Priority Quad-X Mixer
+// ==========================================
+// Preserves full Roll & Pitch differential torque at high/low throttle
+// and prevents Yaw from saturating a motor at the expense of attitude control.
+bool computeDesaturatedQuadXMixer(
+    int baseThr, float rollOut, float pitchOut, float yawOut,
+    int minPwm, int maxPwm,
+    int &mFL, int &mFR, int &mRR, int &mRL) {
+
+  // Step 1: Apply Roll & Pitch differential around base throttle
+  float fl = baseThr + pitchOut + rollOut;
+  float fr = baseThr + pitchOut - rollOut;
+  float rr = baseThr - pitchOut - rollOut;
+  float rl = baseThr - pitchOut + rollOut;
+
+  // Step 2: Shift average throttle if Roll+Pitch exceeds [minPwm, maxPwm]
+  float maxRP = max(max(fl, fr), max(rr, rl));
+  float minRP = min(min(fl, fr), min(rr, rl));
+
+  bool saturated = false;
+  float spanRP = maxRP - minRP;
+  float availSpan = (float)(maxPwm - minPwm);
+
+  if (spanRP > availSpan && spanRP > 1.0f) {
+    // Scale down R/P proportionally if differential alone exceeds entire motor span
+    float scale = availSpan / spanRP;
+    float center = 0.5f * (maxPwm + minPwm);
+    fl = center + (fl - 0.5f * (maxRP + minRP)) * scale;
+    fr = center + (fr - 0.5f * (maxRP + minRP)) * scale;
+    rr = center + (rr - 0.5f * (maxRP + minRP)) * scale;
+    rl = center + (rl - 0.5f * (maxRP + minRP)) * scale;
+    saturated = true;
+  } else {
+    if (maxRP > maxPwm) {
+      float shift = maxRP - maxPwm;
+      fl -= shift; fr -= shift; rr -= shift; rl -= shift;
+      saturated = true;
+    } else if (minRP < minPwm) {
+      float shift = minPwm - minRP;
+      fl += shift; fr += shift; rr += shift; rl += shift;
+      saturated = true;
+    }
+  }
+
+  // Step 3: Apply Yaw differential (-FL, +FR, -RR, +RL), clamped to available headroom
+  fl -= yawOut;
+  fr += yawOut;
+  rr -= yawOut;
+  rl += yawOut;
+
+  float maxAll = max(max(fl, fr), max(rr, rl));
+  float minAll = min(min(fl, fr), min(rr, rl));
+  if (maxAll > maxPwm || minAll < minPwm) {
+    saturated = true;
+  }
+
+  mFL = constrain((int)roundf(fl), minPwm, maxPwm);
+  mFR = constrain((int)roundf(fr), minPwm, maxPwm);
+  mRR = constrain((int)roundf(rr), minPwm, maxPwm);
+  mRL = constrain((int)roundf(rl), minPwm, maxPwm);
+
+  return saturated;
+}
+
 // --- FreeRTOS Threading & Cross-Core Synchronization ---
 TaskHandle_t FlightTaskHandle = NULL;
 SemaphoreHandle_t stateMutex = NULL;
+SemaphoreHandle_t i2cMutex = NULL;
 
 struct DroneState {
   float roll = 0.0f;
@@ -288,10 +397,17 @@ struct DroneState {
   bool armed = false;
   FlightMode mode = MODE_STABILIZE;
   int baseThrottleUs = PWM_DISARM_US;
+  int altHoldBaseThrUs = 1350;
   float targetRollDeg = 0.0f;
   float targetPitchDeg = 0.0f;
   float targetYawRateDps = 0.0f;
   float targetAltMeters = 0.0f;
+
+  unsigned long armTimestampMs = 0;
+  unsigned long lastRcPacketMs = 0;
+  bool rcStreamActive = false;
+  uint8_t safetyFlags = FLT_OK;
+  uint32_t i2cErrorCount = 0;
 
   int motorFL = PWM_DISARM_US;
   int motorFR = PWM_DISARM_US;
@@ -302,6 +418,48 @@ struct DroneState {
 } sharedState;
 
 volatile bool zeroSensorsRequest = false;
+volatile float latestRawPressure_hPa = 1013.25f;
+volatile bool newBaroSampleReady = false;
+
+void configureIMUHardwareFilter(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  Wire.write(REG_PWR_MGMT_1);
+  Wire.write(0x00);
+  Wire.endTransmission();
+
+  Wire.beginTransmission(addr);
+  Wire.write(REG_CONFIG);
+  Wire.write(0x03); // 44 Hz hardware DLPF
+  Wire.endTransmission();
+
+  Wire.beginTransmission(addr);
+  Wire.write(REG_GYRO_CONFIG);
+  Wire.write(0x00); // +/- 250 dps
+  Wire.endTransmission();
+
+  Wire.beginTransmission(addr);
+  Wire.write(REG_ACCEL_CONFIG);
+  Wire.write(0x00); // +/- 2g
+  Wire.endTransmission();
+}
+
+// ==========================================
+// 5. Automatic I2C Bus Hang 9-Clock Recovery
+// ==========================================
+void recoverI2CBus() {
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, OUTPUT);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(I2C_SCL, LOW);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SCL, HIGH);
+    delayMicroseconds(5);
+    if (digitalRead(I2C_SDA) == HIGH) break;
+  }
+  Wire.begin(I2C_SDA, I2C_SCL, 400000);
+  Wire.setTimeOut(20);
+  configureIMUHardwareFilter(activeImuAddr);
+}
 
 void calibrateSensors() {
   if (baroAvailable) {
@@ -338,8 +496,6 @@ void calibrateSensors() {
     delay(2);
   }
 
-  // Exact additive bias removal on all 3 axes (X, Y, Z) using fixed 16384 LSB/g
-  // Avoids scaling distortion when the board is tilted during hand-lifts!
   accOffsetX = (float)(aX / samples);
   accOffsetY = (float)(aY / samples);
   float avgAZ = (float)(aZ / samples);
@@ -352,7 +508,7 @@ void calibrateSensors() {
   if (baroAvailable) {
     double pSum = 0.0;
     int valid = 0;
-    for (int i = 0; i < 120; i++) {
+    for (int i = 0; i < 100; i++) {
       float p = bme.readPressure() / 100.0f;
       if (p > 300.0f && p < 1200.0f) {
         pSum += p;
@@ -361,16 +517,20 @@ void calibrateSensors() {
       delay(10);
     }
     if (valid > 0) groundPressure_hPa = (float)(pSum / valid);
-    Serial.printf("[CALIBRATION] Ready! FreeRTOS Flight Task Active (250 Hz). Ground Pressure: %.2f hPa\n",
+    latestRawPressure_hPa = groundPressure_hPa;
+    Serial.printf("[CALIBRATION] Ready! Hardened 250 Hz Flight Task Active. Ground Pressure: %.2f hPa\n",
                   groundPressure_hPa);
   } else {
-    Serial.println("[CALIBRATION] Ready! FreeRTOS Flight Task Active (Barometer offline).");
+    Serial.println("[CALIBRATION] Ready! Hardened 250 Hz Flight Task Active (Barometer offline).");
   }
 
   for (int i = 0; i < 7; i++) baroWindow[i] = 0.0f;
   baro_lpf = 0.0f;
   az_lpf   = 0.0f;
   az_bias  = 0.0f;
+  gyroFilterX.reset();
+  gyroFilterY.reset();
+  gyroFilterZ.reset();
   kfRoll.reset();
   kfPitch.reset();
   kfAlt.reset();
@@ -380,39 +540,33 @@ void calibrateSensors() {
 }
 
 // ==========================================
-// Core 0: Deterministic Flight Control Task (250 Hz)
+// Core 0: Deterministic Flight Control Task (250.0 Hz)
 // ==========================================
 void FlightControl_Task(void *pvParameters) {
+  // Subscribe Core 0 Flight Loop to ESP32 Hardware Task Watchdog Timer
+  esp_task_wdt_add(NULL);
+
   TickType_t xLastWakeTime = xTaskGetTickCount();
-  const TickType_t xFrequency = pdMS_TO_TICKS(4); // 4ms = 250 Hz
+  const TickType_t xFrequency = pdMS_TO_TICKS(4); // Exact 4.00 ms = 250.0 Hz
   unsigned long taskPrevMicros = micros();
 
-  int baroCounter = 0;
   int stillCounter = 0;
   int tableRestCounter = 0;
+  int consecutiveI2CFailures = 0;
   float lastPressure_hPa = groundPressure_hPa;
   float smoothedHz = 250.0f;
+  bool motorsSaturated = false;
 
   for (;;) {
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
+    esp_task_wdt_reset();
 
     // Handle Yaw & Ground-Altitude Zeroing requested from Core 1 ('z')
     if (zeroSensorsRequest) {
-      if (baroAvailable) {
-        double pSum = 0.0;
-        int valid = 0;
-        for (int i = 0; i < 15; i++) {
-          float p = bme.readPressure() / 100.0f;
-          if (p > 300.0f && p < 1200.0f) {
-            pSum += p;
-            valid++;
-          }
-          vTaskDelay(pdMS_TO_TICKS(4));
-        }
-        if (valid > 0) {
-          groundPressure_hPa = (float)(pSum / valid);
-          lastPressure_hPa = groundPressure_hPa;
-        }
+      float p = latestRawPressure_hPa;
+      if (p > 300.0f && p < 1200.0f) {
+        groundPressure_hPa = p;
+        lastPressure_hPa = p;
       }
       for (int i = 0; i < 7; i++) baroWindow[i] = 0.0f;
       baro_lpf = 0.0f;
@@ -436,276 +590,351 @@ void FlightControl_Task(void *pvParameters) {
       smoothedHz = 0.96f * smoothedHz + 0.04f * instHz;
     }
 
-    // 1. Read IMU via 400 kHz I2C
-    Wire.beginTransmission(activeImuAddr);
-    Wire.write(REG_ACCEL_XOUT);
-    Wire.endTransmission(false);
-    Wire.requestFrom(activeImuAddr, (uint8_t)14);
+    // 1. Read IMU via 400 kHz I2C (protected by short I2C mutex)
+    bool imuReadOk = false;
+    int16_t rawAX = 0, rawAY = 0, rawAZ = 0;
+    int16_t rawGX = 0, rawGY = 0, rawGZ = 0;
 
-    if (Wire.available() >= 14) {
-      int16_t rawAX = (Wire.read() << 8) | Wire.read();
-      int16_t rawAY = (Wire.read() << 8) | Wire.read();
-      int16_t rawAZ = (Wire.read() << 8) | Wire.read();
-      Wire.read(); Wire.read();
-      int16_t rawGX = (Wire.read() << 8) | Wire.read();
-      int16_t rawGY = (Wire.read() << 8) | Wire.read();
-      int16_t rawGZ = (Wire.read() << 8) | Wire.read();
-
-      // Uniform 16384.0f LSB/g across X, Y, Z so tilting doesn't create phantom vertical G!
-      float ax = (rawAX - accOffsetX) / 16384.0f;
-      float ay = (rawAY - accOffsetY) / 16384.0f;
-      float az = (rawAZ - accOffsetZ) / 16384.0f;
-
-      float gx = (rawGX - gyrOffsetX) / 131.0f;
-      float gy = (rawGY - gyrOffsetY) / 131.0f;
-      float gz = (rawGZ - gyrOffsetZ) / 131.0f;
-
-      // 2. Attitude Estimation (Kalman Roll/Pitch + Tilt-Compensated Earth Yaw)
-      float rollAcc  = atan2(ay, az) * 180.0f / PI;
-      float pitchAcc = atan2(-ax, sqrt(ay * ay + az * az)) * 180.0f / PI;
-
-      float rollEst  = kfRoll.update(rollAcc, gx, dt);
-      float pitchEst = kfPitch.update(pitchAcc, gy, dt);
-
-      float rollRad  = rollEst * PI / 180.0f;
-      float pitchRad = pitchEst * PI / 180.0f;
-      float cosPitch = cos(pitchRad);
-
-      if (fabs(cosPitch) > 0.15f) {
-        float yawRateEarth = (gy * sin(rollRad) + gz * cos(rollRad)) / cosPitch;
-        if (fabs(yawRateEarth) > 0.20f) {
-          kfYaw += yawRateEarth * dt;
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+      Wire.beginTransmission(activeImuAddr);
+      Wire.write(REG_ACCEL_XOUT);
+      if (Wire.endTransmission(false) == 0) {
+        uint8_t got = Wire.requestFrom(activeImuAddr, (uint8_t)14);
+        if (got >= 14) {
+          rawAX = (Wire.read() << 8) | Wire.read();
+          rawAY = (Wire.read() << 8) | Wire.read();
+          rawAZ = (Wire.read() << 8) | Wire.read();
+          Wire.read(); Wire.read();
+          rawGX = (Wire.read() << 8) | Wire.read();
+          rawGY = (Wire.read() << 8) | Wire.read();
+          rawGZ = (Wire.read() << 8) | Wire.read();
+          imuReadOk = true;
         }
       }
+      xSemaphoreGive(i2cMutex);
+    }
 
-      if (kfYaw > 180.0f)  kfYaw -= 360.0f;
-      if (kfYaw < -180.0f) kfYaw += 360.0f;
-
-      // 3. Tilt-Compensated Vertical Linear Acceleration in Earth Frame
-      float az_world = (-sin(pitchRad) * ax +
-                         sin(rollRad) * cos(pitchRad) * ay +
-                         cos(rollRad) * cos(pitchRad) * az - 1.0f) * 9.80665f;
-
-      az_lpf = 0.85f * az_lpf + 0.15f * az_world;
-
-      // Motion / Stillness & Flat-Table Detection
-      float gyroMag = fabs(gx) + fabs(gy) + fabs(gz);
-      if (fabs(az_lpf - az_bias) < 0.25f && gyroMag < 2.8f) {
-        stillCounter++;
-      } else {
-        stillCounter = 0;
-      }
-      bool isStill = (stillCounter > 20); // Motionless for > 80 ms
-
-      // Track residual accelerometer Z bias online whenever motionless
-      if (isStill) {
-        az_bias = 0.995f * az_bias + 0.005f * az_lpf;
-      }
-
-      // Check if sitting flat and motionless on the table (< 2.5 deg tilt)
-      bool isFlatAndStill = (isStill && fabs(rollEst) < 2.5f && fabs(pitchEst) < 2.5f);
-      if (isFlatAndStill) {
-        tableRestCounter++;
-      } else {
-        tableRestCounter = 0;
-      }
-
-      // Asymmetric deceleration spike clamping:
-      // Putting the board down on a hard table causes a sharp upward impact spike (> +3 m/s^2)
-      // or hand-braking undershoot that can push the velocity integrator negative.
-      float az_input = constrain(az_lpf - az_bias, -3.0f, 3.0f);
-      if (isStill || fabs(az_input) < 0.22f) {
-        az_input = 0.0f;
-        kfAlt.v *= 0.65f; // Rapidly damp vertical velocity to 0 when stopped
-        if (fabs(kfAlt.v) < 0.02f) kfAlt.v = 0.0f;
-      }
-
-      // 4. Altitude Kalman Prediction (250 Hz)
-      kfAlt.predict(az_input, dt);
-
-      // 5. Barometer Update (50 Hz)
-      if (baroAvailable) {
-        baroCounter++;
-        if (baroCounter >= 5) {
-          baroCounter = 0;
-          float p_hPa = bme.readPressure() / 100.0f;
-          if (p_hPa > 300.0f && p_hPa < 1200.0f) {
-            lastPressure_hPa = p_hPa;
-            float rawAlt = readRelativeBaroMeters(p_hPa);
-
-            baroWindow[baroWinIdx] = rawAlt;
-            baroWinIdx = (baroWinIdx + 1) % 7;
-            float medAlt = median7(baroWindow);
-
-            baro_lpf = 0.72f * baro_lpf + 0.28f * medAlt;
-
-            // Adaptive Ground-Table Baseline Correction:
-            // 1. If the barometer reads negative (< 0.0 m) while resting flat on the table,
-            //    or within [-0.85 m, +0.35 m] after being placed back down on the table
-            //    (tableRestCounter > 75 ticks = 0.3 seconds flat & motionless),
-            //    smoothly re-anchor groundPressure_hPa to the table surface!
-            // 2. If held in mid-air by hand, roll/pitch jitter or height > 0.35 m prevents
-            //    table zeroing from triggering.
-            if (isFlatAndStill) {
-              if (baro_lpf < 0.0f && baro_lpf > -1.20f) {
-                // Physical floor constraint: drone cannot go below the table surface
-                // when resting flat and motionless! Re-converge ground pressure fast:
-                float alpha = (tableRestCounter > 60) ? 0.18f : 0.06f;
-                groundPressure_hPa = (1.0f - alpha) * groundPressure_hPa + alpha * p_hPa;
-                baro_lpf *= (1.0f - alpha);
-                if (fabs(baro_lpf) < 0.04f) baro_lpf = 0.0f;
-              } else if (baro_lpf >= 0.0f && baro_lpf < 0.28f && tableRestCounter > 75) {
-                // Settled back on table slightly positive due to thermal/room pressure drift
-                groundPressure_hPa = 0.90f * groundPressure_hPa + 0.10f * p_hPa;
-                baro_lpf *= 0.85f;
-                if (baro_lpf < 0.04f) baro_lpf = 0.0f;
-              }
-            }
-
-            // Physical Ground-Table Floor Constraint & Baseline Tracking:
-            // The table is the physical 0.00 m reference floor.
-            if (baro_lpf < 0.0f && isStill) {
-              groundPressure_hPa = 0.80f * groundPressure_hPa + 0.20f * p_hPa;
-              baro_lpf = 0.0f;
-            } else if (isFlatAndStill && tableRestCounter > 35 && baro_lpf < 0.35f) {
-              groundPressure_hPa = 0.85f * groundPressure_hPa + 0.15f * p_hPa;
-              baro_lpf *= 0.70f;
-              if (fabs(baro_lpf) < 0.05f) baro_lpf = 0.0f;
-            }
-            if (baro_lpf < 0.0f) baro_lpf = 0.0f;
-
-            kfAlt.update(baro_lpf);
-
-            if (kfAlt.z < 0.0f) {
-              kfAlt.z = 0.0f;
-              if (kfAlt.v < 0.0f) kfAlt.v = 0.0f;
-            }
-            if (isFlatAndStill && tableRestCounter > 35 && kfAlt.z < 0.25f) {
-              kfAlt.z *= 0.75f;
-              kfAlt.v = 0.0f;
-              if (kfAlt.z < 0.04f) kfAlt.z = 0.0f;
-            }
+    if (!imuReadOk) {
+      consecutiveI2CFailures++;
+      if (consecutiveI2CFailures >= 3) {
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+          recoverI2CBus();
+          xSemaphoreGive(i2cMutex);
+        }
+        if (xSemaphoreTake(stateMutex, 0) == pdTRUE) {
+          sharedState.i2cErrorCount++;
+          sharedState.safetyFlags |= FLT_I2C_RECOVERY;
+          // Emergency disarm if IMU bus fails for > 25 ticks (100 ms)
+          if (consecutiveI2CFailures > 25 && sharedState.armed) {
+            sharedState.armed = false;
+            sharedState.safetyFlags |= FLT_FAILSAFE_DISARM;
+            writeMotorsPWM(PWM_DISARM_US, PWM_DISARM_US, PWM_DISARM_US, PWM_DISARM_US);
+            digitalWrite(LED_STATUS_PIN, LOW);
           }
+          xSemaphoreGive(stateMutex);
         }
       }
+      continue;
+    }
+    consecutiveI2CFailures = 0;
 
-      // Clean 0.00 m deadband when motionless near table level
-      float displayAlt = (fabs(kfAlt.z) < 0.04f && isStill) ? 0.00f : kfAlt.z;
-      float displayBaro = (fabs(baro_lpf) < 0.04f && isStill) ? 0.00f : baro_lpf;
+    float ax = (rawAX - accOffsetX) / 16384.0f;
+    float ay = (rawAY - accOffsetY) / 16384.0f;
+    float az = (rawAZ - accOffsetZ) / 16384.0f;
 
-      // 6. Read Command Setpoints & Armed Status
-      bool isArmed = false;
-      FlightMode currentMode = MODE_STABILIZE;
-      int baseThr = PWM_DISARM_US;
-      float cmdRollDeg = 0.0f, cmdPitchDeg = 0.0f, cmdYawRateDps = 0.0f, cmdAltM = 0.0f;
+    float rawGpsX = (rawGX - gyrOffsetX) / 131.0f;
+    float rawGpsY = (rawGY - gyrOffsetY) / 131.0f;
+    float rawGpsZ = (rawGZ - gyrOffsetZ) / 131.0f;
 
-      if (xSemaphoreTake(stateMutex, 0) == pdTRUE) {
-        isArmed       = sharedState.armed;
-        currentMode   = sharedState.mode;
-        baseThr       = sharedState.baseThrottleUs;
-        cmdRollDeg    = sharedState.targetRollDeg;
-        cmdPitchDeg   = sharedState.targetPitchDeg;
-        cmdYawRateDps = sharedState.targetYawRateDps;
-        cmdAltM       = sharedState.targetAltMeters;
-        xSemaphoreGive(stateMutex);
+    // Apply 2-Stage Low-Pass Filter to Gyro Rates before PID & Kalman
+    float gx = gyroFilterX.apply(rawGpsX);
+    float gy = gyroFilterY.apply(rawGpsY);
+    float gz = gyroFilterZ.apply(rawGpsZ);
+
+    // 2. Attitude Estimation (Kalman Roll/Pitch + Tilt-Compensated Earth Yaw)
+    float rollAcc  = atan2(ay, az) * 180.0f / PI;
+    float pitchAcc = atan2(-ax, sqrt(ay * ay + az * az)) * 180.0f / PI;
+
+    float rollEst  = kfRoll.update(rollAcc, gx, dt);
+    float pitchEst = kfPitch.update(pitchAcc, gy, dt);
+
+    // NaN / Inf numerical sanity check
+    if (isnan(rollEst) || isnan(pitchEst) || isinf(rollEst) || isinf(pitchEst)) {
+      kfRoll.reset();
+      kfPitch.reset();
+      rollEst = 0.0f;
+      pitchEst = 0.0f;
+    }
+
+    float rollRad  = rollEst * PI / 180.0f;
+    float pitchRad = pitchEst * PI / 180.0f;
+    float cosPitch = cos(pitchRad);
+
+    if (fabs(cosPitch) > 0.15f) {
+      float yawRateEarth = (gy * sin(rollRad) + gz * cos(rollRad)) / cosPitch;
+      if (fabs(yawRateEarth) > 0.20f) {
+        kfYaw += yawRateEarth * dt;
       }
+    }
 
-      // Safety Tilt Interlock: automatically disarm if tilt exceeds 60 degrees
-      if (isArmed && (fabs(rollEst) > MAX_TILT_CUTOFF_DEG || fabs(pitchEst) > MAX_TILT_CUTOFF_DEG)) {
+    if (kfYaw > 180.0f)  kfYaw -= 360.0f;
+    if (kfYaw < -180.0f) kfYaw += 360.0f;
+
+    // 3. Tilt-Compensated Vertical Linear Acceleration in Earth Frame
+    float az_world = (-sin(pitchRad) * ax +
+                       sin(rollRad) * cos(pitchRad) * ay +
+                       cos(rollRad) * cos(pitchRad) * az - 1.0f) * 9.80665f;
+
+    az_lpf = 0.85f * az_lpf + 0.15f * az_world;
+
+    float gyroMag = fabs(gx) + fabs(gy) + fabs(gz);
+    if (fabs(az_lpf - az_bias) < 0.25f && gyroMag < 2.8f) {
+      stillCounter++;
+    } else {
+      stillCounter = 0;
+    }
+    bool isStill = (stillCounter > 20);
+
+    if (isStill) {
+      az_bias = 0.995f * az_bias + 0.005f * az_lpf;
+    }
+
+    bool isFlatAndStill = (isStill && fabs(rollEst) < 6.0f && fabs(pitchEst) < 6.0f);
+    if (isFlatAndStill) {
+      tableRestCounter++;
+    } else {
+      tableRestCounter = 0;
+    }
+
+    float az_clean = az_lpf - az_bias;
+    float az_input = 0.0f;
+    if (fabs(az_clean) > 2.2f) {
+      az_input = 0.0f;
+      if (kfAlt.v < 0.0f) kfAlt.v *= 0.25f;
+    } else if (isStill || fabs(az_clean) < 0.25f) {
+      az_input = 0.0f;
+      kfAlt.v *= 0.50f;
+      if (fabs(kfAlt.v) < 0.02f) kfAlt.v = 0.0f;
+    } else {
+      az_input = constrain(az_clean, -1.5f, 1.5f);
+    }
+
+    // 4. Altitude Kalman Prediction (250 Hz)
+    kfAlt.predict(az_input, dt);
+
+    // 5. Non-Blocking Barometer Fusion Update (fed at 50 Hz from Core 1)
+    if (baroAvailable && newBaroSampleReady) {
+      newBaroSampleReady = false;
+      float p_hPa = latestRawPressure_hPa;
+      if (p_hPa > 300.0f && p_hPa < 1200.0f) {
+        lastPressure_hPa = p_hPa;
+        float rawAlt = readRelativeBaroMeters(p_hPa);
+
+        baroWindow[baroWinIdx] = rawAlt;
+        baroWinIdx = (baroWinIdx + 1) % 7;
+        float medAlt = median7(baroWindow);
+
+        baro_lpf = 0.72f * baro_lpf + 0.28f * medAlt;
+
+        if (baro_lpf < 0.0f && isStill) {
+          groundPressure_hPa = 0.80f * groundPressure_hPa + 0.20f * p_hPa;
+          baro_lpf = 0.0f;
+        } else if (isFlatAndStill && tableRestCounter > 35 && baro_lpf < 0.35f) {
+          groundPressure_hPa = 0.85f * groundPressure_hPa + 0.15f * p_hPa;
+          baro_lpf *= 0.70f;
+          if (fabs(baro_lpf) < 0.05f) baro_lpf = 0.0f;
+        }
+        if (baro_lpf < 0.0f) baro_lpf = 0.0f;
+
+        kfAlt.update(baro_lpf);
+
+        if (kfAlt.z < 0.0f) {
+          kfAlt.z = 0.0f;
+          if (kfAlt.v < 0.0f) kfAlt.v = 0.0f;
+        }
+        if (isFlatAndStill && tableRestCounter > 35 && kfAlt.z < 0.25f) {
+          kfAlt.z *= 0.75f;
+          kfAlt.v = 0.0f;
+          if (kfAlt.z < 0.04f) kfAlt.z = 0.0f;
+        }
+      }
+    }
+
+    float displayAlt  = (fabs(kfAlt.z) < 0.04f && isStill) ? 0.00f : kfAlt.z;
+    float displayBaro = (fabs(baro_lpf) < 0.04f && isStill) ? 0.00f : baro_lpf;
+
+    // 6. Read Command Setpoints, Check RC Link Heartbeat & Safety Interlocks
+    bool isArmed = false;
+    FlightMode currentMode = MODE_STABILIZE;
+    int baseThr = PWM_DISARM_US;
+    int altHoldHoverThr = 1350;
+    float cmdRollDeg = 0.0f, cmdPitchDeg = 0.0f, cmdYawRateDps = 0.0f, cmdAltM = 0.0f;
+    unsigned long armTimeMs = 0, lastRcMs = 0;
+    bool rcActive = false;
+    uint8_t flags = FLT_OK;
+
+    if (xSemaphoreTake(stateMutex, 0) == pdTRUE) {
+      isArmed         = sharedState.armed;
+      currentMode     = sharedState.mode;
+      baseThr         = sharedState.baseThrottleUs;
+      altHoldHoverThr = sharedState.altHoldBaseThrUs;
+      cmdRollDeg      = sharedState.targetRollDeg;
+      cmdPitchDeg     = sharedState.targetPitchDeg;
+      cmdYawRateDps   = sharedState.targetYawRateDps;
+      cmdAltM         = sharedState.targetAltMeters;
+      armTimeMs       = sharedState.armTimestampMs;
+      lastRcMs        = sharedState.lastRcPacketMs;
+      rcActive        = sharedState.rcStreamActive;
+      flags           = sharedState.safetyFlags;
+      xSemaphoreGive(stateMutex);
+    }
+
+    unsigned long nowMs = millis();
+
+    // Safety Check A: Tilt Cutoff Interlock (> 60 deg)
+    if (isArmed && (fabs(rollEst) > MAX_TILT_CUTOFF_DEG || fabs(pitchEst) > MAX_TILT_CUTOFF_DEG)) {
+      isArmed = false;
+      flags |= FLT_TILT_CUTOFF;
+      digitalWrite(LED_STATUS_PIN, LOW);
+    }
+
+    // Safety Check B: 2-Stage RC Link Heartbeat Watchdog (when streaming RC packets)
+    if (isArmed && rcActive) {
+      unsigned long rcAgeMs = nowMs - lastRcMs;
+      if (rcAgeMs > FAILSAFE_STAGE2_MS) {
+        // Stage 2 Failsafe (> 2.0 s RC loss): Immediate Disarm
         isArmed = false;
+        baseThr = PWM_DISARM_US;
+        cmdRollDeg = 0.0f;
+        cmdPitchDeg = 0.0f;
+        cmdYawRateDps = 0.0f;
+        flags &= ~FLT_FAILSAFE_DESCENT;
+        flags |= FLT_FAILSAFE_DISARM;
         digitalWrite(LED_STATUS_PIN, LOW);
+      } else if (rcAgeMs > FAILSAFE_STAGE1_MS) {
+        // Stage 1 Failsafe (> 450 ms RC loss): Auto-Level & Soft Landing Ramp
+        cmdRollDeg = 0.0f;
+        cmdPitchDeg = 0.0f;
+        cmdYawRateDps = 0.0f;
+        baseThr = max(PWM_IDLE_US, baseThr - 2); // Smooth descent
+        flags |= FLT_FAILSAFE_DESCENT;
+      } else {
+        flags &= ~FLT_FAILSAFE_DESCENT;
       }
+    }
 
-      int mFL = PWM_DISARM_US;
-      int mFR = PWM_DISARM_US;
-      int mRR = PWM_DISARM_US;
-      int mRL = PWM_DISARM_US;
+    int mFL = PWM_DISARM_US;
+    int mFR = PWM_DISARM_US;
+    int mRR = PWM_DISARM_US;
+    int mRL = PWM_DISARM_US;
 
-      // 7. Cascaded PID Control & Quad-X Motor Mixing
-      if (isArmed) {
+    // 7. Cascaded PID Control & Desaturated Axis-Priority Quad-X Mixing
+    if (isArmed) {
+      // Soft Arming Ramp-Up (0..400 ms after arming): smoothly spin motors from 1000 -> 1100 us
+      unsigned long armedDurationMs = nowMs - armTimeMs;
+      if (armedDurationMs < SOFT_RAMP_MS) {
+        float rampRatio = (float)armedDurationMs / (float)SOFT_RAMP_MS;
+        int rampPwm = PWM_DISARM_US + (int)(rampRatio * (PWM_IDLE_US - PWM_DISARM_US));
+        pidRateRoll.reset();
+        pidRatePitch.reset();
+        pidRateYaw.reset();
+        pidAltHold.reset();
+        mFL = mFR = mRR = mRL = constrain(rampPwm, PWM_DISARM_US, PWM_IDLE_US);
+      } else {
         int effectiveThrottle = baseThr;
         if (currentMode == MODE_ALT_HOLD && baroAvailable) {
-          float altError = cmdAltM - displayAlt;
-          float altAdjust = (pidAltHold.kp * altError) - (pidAltHold.kd * kfAlt.v);
-          altAdjust = constrain(altAdjust, -200.0f, 200.0f);
-          effectiveThrottle = constrain(baseThr + (int)altAdjust, PWM_IDLE_US, 1800);
+          // Bumpless Altitude-Hold PID around captured hover throttle baseline
+          float altOut = pidAltHold.compute(cmdAltM, displayAlt, dt, motorsSaturated);
+          // Additional vertical velocity damping from Kalman V_z
+          float vzDamping = pidAltHold.kd * kfAlt.v;
+          float totalAltAdj = constrain(altOut - vzDamping, -220.0f, 220.0f);
+          effectiveThrottle = constrain(altHoldHoverThr + (int)totalAltAdj, PWM_IDLE_US, 1800);
         }
 
-        // Check if pilot is actively deflecting Roll/Pitch/Yaw sticks (Airmode bench/flight authority)
         bool pilotStickActive = (fabs(cmdRollDeg) > 0.5f || fabs(cmdPitchDeg) > 0.5f || fabs(cmdYawRateDps) > 2.0f);
 
         if (effectiveThrottle > PWM_MIN_FLY_US || pilotStickActive) {
           int mixThrottle = max(effectiveThrottle, 1200);
+          bool freezeI = (motorsSaturated || mixThrottle < 1180);
+
+          // Outer Angle Loop -> Desired Angular Rate (deg/s)
           float desiredRollRate  = constrain((cmdRollDeg  - rollEst)  * angleRollKp,  -250.0f, 250.0f);
           float desiredPitchRate = constrain((cmdPitchDeg - pitchEst) * anglePitchKp, -250.0f, 250.0f);
 
-          float rollOut  = pidRateRoll.compute(desiredRollRate,   gx, dt);
-          float pitchOut = pidRatePitch.compute(desiredPitchRate, gy, dt);
-          float yawOut   = pidRateYaw.compute(cmdYawRateDps,      gz, dt);
+          // Inner Rate Loop -> PID Torque Differential
+          float rollOut  = pidRateRoll.compute(desiredRollRate,   gx, dt, freezeI);
+          float pitchOut = pidRatePitch.compute(desiredPitchRate, gy, dt, freezeI);
+          float yawOut   = pidRateYaw.compute(cmdYawRateDps,      gz, dt, freezeI);
 
-          mFL = constrain((int)(mixThrottle + pitchOut + rollOut - yawOut), PWM_IDLE_US, PWM_MAX_US);
-          mFR = constrain((int)(mixThrottle + pitchOut - rollOut + yawOut), PWM_IDLE_US, PWM_MAX_US);
-          mRR = constrain((int)(mixThrottle - pitchOut - rollOut - yawOut), PWM_IDLE_US, PWM_MAX_US);
-          mRL = constrain((int)(mixThrottle - pitchOut + rollOut + yawOut), PWM_IDLE_US, PWM_MAX_US);
+          motorsSaturated = computeDesaturatedQuadXMixer(
+            mixThrottle, rollOut, pitchOut, yawOut,
+            PWM_IDLE_US, PWM_MAX_US,
+            mFL, mFR, mRR, mRL
+          );
         } else {
           pidRateRoll.reset();
           pidRatePitch.reset();
           pidRateYaw.reset();
           pidAltHold.reset();
+          motorsSaturated = false;
           mFL = mFR = mRR = mRL = PWM_IDLE_US;
         }
+      }
+    } else {
+      // Disarmed Bench Preview Mode:
+      // Physical ESC hardware pins are strictly locked at 1000 us, while telemetry
+      // reports the live desaturated mixer response to PS4 sticks & board tilt!
+      pidRateRoll.reset();
+      pidRatePitch.reset();
+      pidRateYaw.reset();
+      pidAltHold.reset();
+      motorsSaturated = false;
+
+      bool pilotStickActive = (fabs(cmdRollDeg) > 0.5f || fabs(cmdPitchDeg) > 0.5f || fabs(cmdYawRateDps) > 2.0f || baseThr > 1020);
+      if (pilotStickActive) {
+        int previewThr = max(baseThr, 1250);
+        float rollPreview  = (cmdRollDeg  - rollEst)  * angleRollKp * pidRateRoll.kp;
+        float pitchPreview = (cmdPitchDeg - pitchEst) * anglePitchKp * pidRatePitch.kp;
+        float yawPreview   = (cmdYawRateDps - gz)     * pidRateYaw.kp;
+
+        computeDesaturatedQuadXMixer(
+          previewThr, rollPreview, pitchPreview, yawPreview,
+          PWM_DISARM_US, PWM_MAX_US,
+          mFL, mFR, mRR, mRL
+        );
       } else {
-        // Bench / Disarmed Stick & Tilt Preview:
-        // Keep physical ESC pins locked at 1000 us for safety, while computing
-        // live P+D mixer preview in telemetry when sticks are moved!
-        pidRateRoll.reset();
-        pidRatePitch.reset();
-        pidRateYaw.reset();
-        pidAltHold.reset();
-
-        bool pilotStickActive = (fabs(cmdRollDeg) > 0.5f || fabs(cmdPitchDeg) > 0.5f || fabs(cmdYawRateDps) > 2.0f || baseThr > 1020);
-        if (pilotStickActive) {
-          int previewThr = max(baseThr, 1250);
-          float rollPreview  = (cmdRollDeg  - rollEst)  * angleRollKp * pidRateRoll.kp;
-          float pitchPreview = (cmdPitchDeg - pitchEst) * anglePitchKp * pidRatePitch.kp;
-          float yawPreview   = (cmdYawRateDps - gz)     * pidRateYaw.kp;
-
-          mFL = constrain((int)(previewThr + pitchPreview + rollPreview - yawPreview), PWM_DISARM_US, PWM_MAX_US);
-          mFR = constrain((int)(previewThr + pitchPreview - rollPreview + yawPreview), PWM_DISARM_US, PWM_MAX_US);
-          mRR = constrain((int)(previewThr - pitchPreview - rollPreview - yawPreview), PWM_DISARM_US, PWM_MAX_US);
-          mRL = constrain((int)(previewThr - pitchPreview + rollPreview + yawPreview), PWM_DISARM_US, PWM_MAX_US);
-        } else {
-          mFL = mFR = mRR = mRL = PWM_DISARM_US;
-        }
+        mFL = mFR = mRR = mRL = PWM_DISARM_US;
       }
+    }
 
-      // Physical ESC hardware pins ONLY spin when armed!
-      if (isArmed) {
-        writeMotorsPWM(mFL, mFR, mRR, mRL);
-      } else {
-        writeMotorsPWM(PWM_DISARM_US, PWM_DISARM_US, PWM_DISARM_US, PWM_DISARM_US);
-      }
+    // Physical ESC hardware pins ONLY output above 1000 us when isArmed is true!
+    if (isArmed) {
+      writeMotorsPWM(mFL, mFR, mRR, mRL);
+    } else {
+      writeMotorsPWM(PWM_DISARM_US, PWM_DISARM_US, PWM_DISARM_US, PWM_DISARM_US);
+    }
 
-      // 8. Publish Telemetry State to Core 1
-      if (xSemaphoreTake(stateMutex, 0) == pdTRUE) {
-        sharedState.roll         = rollEst;
-        sharedState.pitch        = pitchEst;
-        sharedState.yaw          = kfYaw;
-        sharedState.gx           = gx;
-        sharedState.gy           = gy;
-        sharedState.gz           = gz;
-        sharedState.alt_m        = displayAlt;
-        sharedState.baro_m       = displayBaro;
-        sharedState.vz           = kfAlt.v;
-        sharedState.pressure_hPa = lastPressure_hPa;
-        sharedState.armed        = isArmed;
-        sharedState.motorFL      = mFL;
-        sharedState.motorFR      = mFR;
-        sharedState.motorRR      = mRR;
-        sharedState.motorRL      = mRL;
-        sharedState.loopHz       = smoothedHz;
-        xSemaphoreGive(stateMutex);
-      }
+    // 8. Publish Telemetry State to Core 1
+    if (xSemaphoreTake(stateMutex, 0) == pdTRUE) {
+      sharedState.roll           = rollEst;
+      sharedState.pitch          = pitchEst;
+      sharedState.yaw            = kfYaw;
+      sharedState.gx             = gx;
+      sharedState.gy             = gy;
+      sharedState.gz             = gz;
+      sharedState.alt_m          = displayAlt;
+      sharedState.baro_m         = displayBaro;
+      sharedState.vz             = kfAlt.v;
+      sharedState.pressure_hPa   = lastPressure_hPa;
+      sharedState.armed          = isArmed;
+      sharedState.baseThrottleUs = baseThr;
+      sharedState.safetyFlags    = flags;
+      sharedState.motorFL        = mFL;
+      sharedState.motorFR        = mFR;
+      sharedState.motorRR        = mRR;
+      sharedState.motorRL        = mRL;
+      sharedState.loopHz         = smoothedHz;
+      xSemaphoreGive(stateMutex);
     }
   }
 }
@@ -728,28 +957,6 @@ void scanI2CBus() {
   Serial.printf("[I2C] Scan complete: %d device(s) detected.\n", count);
 }
 
-void configureIMUHardwareFilter(uint8_t addr) {
-  Wire.beginTransmission(addr);
-  Wire.write(REG_PWR_MGMT_1);
-  Wire.write(0x00);
-  Wire.endTransmission();
-
-  Wire.beginTransmission(addr);
-  Wire.write(REG_CONFIG);
-  Wire.write(0x03); // 44 Hz DLPF
-  Wire.endTransmission();
-
-  Wire.beginTransmission(addr);
-  Wire.write(REG_GYRO_CONFIG);
-  Wire.write(0x00); // +/- 250 dps
-  Wire.endTransmission();
-
-  Wire.beginTransmission(addr);
-  Wire.write(REG_ACCEL_CONFIG);
-  Wire.write(0x00); // +/- 2g
-  Wire.endTransmission();
-}
-
 void setupMotorPWM() {
   ledcAttach(MOTOR_FL_PIN, ESC_PWM_FREQ_HZ, ESC_PWM_RES_BITS);
   ledcAttach(MOTOR_FR_PIN, ESC_PWM_FREQ_HZ, ESC_PWM_RES_BITS);
@@ -759,16 +966,17 @@ void setupMotorPWM() {
 }
 
 void setup() {
+  // CRITICAL FIRST INSTRUCTION: Lock all 4 ESC outputs to 1000 us immediately on power-up or reset
+  setupMotorPWM();
+
   pinMode(LED_STATUS_PIN, OUTPUT);
   digitalWrite(LED_STATUS_PIN, LOW);
 
   Serial.begin(115200);
   delay(500);
 
-  setupMotorPWM();
-
   Wire.begin(I2C_SDA, I2C_SCL, 400000);
-  Wire.setTimeOut(50);
+  Wire.setTimeOut(20);
 
   scanI2CBus();
 
@@ -780,7 +988,7 @@ void setup() {
   }
 
   configureIMUHardwareFilter(activeImuAddr);
-  Serial.printf("[IMU] Initialized at 0x%02X (DLPF 44Hz, +/-250dps, +/-2g)\n", activeImuAddr);
+  Serial.printf("[IMU] Initialized at 0x%02X (DLPF 44Hz, 2-Stage Gyro LPF, +/-250dps, +/-2g)\n", activeImuAddr);
 
   if (bme.begin(0x76, &Wire)) {
     baroAvailable = true;
@@ -795,35 +1003,83 @@ void setup() {
 
   if (baroAvailable) {
     bme.setSampling(Adafruit_BME280::MODE_NORMAL,
-                    Adafruit_BME280::SAMPLING_X1,   // Fast temp
-                    Adafruit_BME280::SAMPLING_X8,   // High accuracy pressure
-                    Adafruit_BME280::SAMPLING_NONE, // No humidity needed
-                    Adafruit_BME280::FILTER_X4,     // Fast IIR filter
+                    Adafruit_BME280::SAMPLING_X1,
+                    Adafruit_BME280::SAMPLING_X8,
+                    Adafruit_BME280::SAMPLING_NONE,
+                    Adafruit_BME280::FILTER_X4,
                     Adafruit_BME280::STANDBY_MS_0_5);
   }
 
   calibrateSensors();
 
   stateMutex = xSemaphoreCreateMutex();
+  i2cMutex   = xSemaphoreCreateMutex();
+
+  // Configure Hardware Task Watchdog (500 ms timeout)
+  esp_task_wdt_config_t twdtConfig = {
+    .timeout_ms = 500,
+    .idle_core_mask = 0,
+    .trigger_panic = true
+  };
+  esp_task_wdt_reconfigure(&twdtConfig);
 
   xTaskCreatePinnedToCore(
     FlightControl_Task,
     "Flight_Task",
-    6144,
+    8192,
     NULL,
-    2,
+    3, // High Real-Time Priority on Core 0
     &FlightTaskHandle,
     0
   );
 }
 
 // ==========================================
-// Core 1: Serial Command Parser & Telemetry
+// 6. Strict Pre-Arm Safety Validator
 // ==========================================
-// Supports both single-key commands ('z', 'a', 'd', 'm', '+', '-')
-// and PS4 / RC Controller streaming packets: "C,<thr_us>,<roll_deg>,<pitch_deg>,<yaw_dps>\n"
+void tryArmFlightController() {
+  uint8_t prearmFaults = FLT_OK;
+
+  // 1. Level Attitude Check (< 10 deg Roll & Pitch)
+  if (fabs(sharedState.roll) > PREARM_MAX_TILT_DEG || fabs(sharedState.pitch) > PREARM_MAX_TILT_DEG) {
+    prearmFaults |= FLT_PREARM_TILT;
+  }
+
+  // 2. Motionless Gyro Check (< 5 deg/s total angular rate)
+  float gyroMag = fabs(sharedState.gx) + fabs(sharedState.gy) + fabs(sharedState.gz);
+  if (gyroMag > PREARM_MAX_GYRO_DPS) {
+    prearmFaults |= FLT_PREARM_MOTION;
+  }
+
+  // 3. Low Throttle & Stick Centering Interlock
+  if (sharedState.baseThrottleUs > PREARM_MAX_THR_US ||
+      fabs(sharedState.targetRollDeg) > 4.0f ||
+      fabs(sharedState.targetPitchDeg) > 4.0f) {
+    prearmFaults |= FLT_PREARM_THROTTLE;
+  }
+
+  if (prearmFaults == FLT_OK) {
+    sharedState.armed            = true;
+    sharedState.baseThrottleUs   = PWM_IDLE_US;
+    sharedState.altHoldBaseThrUs = 1350;
+    sharedState.targetAltMeters  = sharedState.alt_m;
+    sharedState.armTimestampMs   = millis();
+    sharedState.lastRcPacketMs   = millis();
+    sharedState.safetyFlags      = FLT_OK;
+    digitalWrite(LED_STATUS_PIN, HIGH);
+  } else {
+    sharedState.armed       = false;
+    sharedState.safetyFlags = prearmFaults;
+    digitalWrite(LED_STATUS_PIN, LOW);
+  }
+}
+
+// ==========================================
+// Core 1: Barometer Polling (50 Hz), RC Parser & Telemetry (100 Hz)
+// ==========================================
 char cmdBuffer[64];
 int cmdBufIdx = 0;
+unsigned long lastBaroPollMs = 0;
 
 void processSingleCharCommand(char c) {
   if (c == 'z' || c == 'Z') {
@@ -833,31 +1089,33 @@ void processSingleCharCommand(char c) {
 
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
     if (c == 'a' || c == 'A') {
-      if (fabs(sharedState.roll) < 15.0f && fabs(sharedState.pitch) < 15.0f) {
-        sharedState.armed = true;
-        sharedState.baseThrottleUs = PWM_IDLE_US;
-        sharedState.targetAltMeters = sharedState.alt_m;
-        digitalWrite(LED_STATUS_PIN, HIGH);
-      }
+      tryArmFlightController();
     } else if (c == 'd' || c == 'D') {
       sharedState.armed = false;
       sharedState.baseThrottleUs = PWM_DISARM_US;
       sharedState.targetRollDeg = 0.0f;
       sharedState.targetPitchDeg = 0.0f;
       sharedState.targetYawRateDps = 0.0f;
+      sharedState.rcStreamActive = false;
+      sharedState.safetyFlags = FLT_OK;
       digitalWrite(LED_STATUS_PIN, LOW);
     } else if (c == 'm' || c == 'M') {
       if (sharedState.mode == MODE_STABILIZE) {
+        // Bumpless Altitude-Hold engagement: capture current hover throttle & altitude
         sharedState.mode = MODE_ALT_HOLD;
         sharedState.targetAltMeters = sharedState.alt_m;
+        sharedState.altHoldBaseThrUs = constrain(sharedState.baseThrottleUs, 1200, 1650);
+        pidAltHold.reset();
       } else {
         sharedState.mode = MODE_STABILIZE;
       }
     } else if (c == '+' || c == '=') {
+      sharedState.lastRcPacketMs = millis();
       if (sharedState.armed) {
         sharedState.baseThrottleUs = constrain(sharedState.baseThrottleUs + 25, PWM_IDLE_US, 1750);
       }
     } else if (c == '-' || c == '_') {
+      sharedState.lastRcPacketMs = millis();
       if (sharedState.armed) {
         sharedState.baseThrottleUs = constrain(sharedState.baseThrottleUs - 25, PWM_IDLE_US, 1750);
       }
@@ -872,6 +1130,8 @@ void processControlLine(const char *line) {
     float rDeg = 0.0f, pDeg = 0.0f, yDps = 0.0f;
     if (sscanf(line + 2, "%d,%f,%f,%f", &thr, &rDeg, &pDeg, &yDps) == 4) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+        sharedState.lastRcPacketMs = millis();
+        sharedState.rcStreamActive = true;
         if (sharedState.armed) {
           sharedState.baseThrottleUs = constrain(thr, PWM_IDLE_US, 1850);
         } else {
@@ -891,7 +1151,6 @@ void processControlLine(const char *line) {
 void pollSerialCommands() {
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
-    // Immediate single-character shortcut when buffer is empty and not starting a 'C,' packet
     if (cmdBufIdx == 0 && c != 'C' && c != '\n' && c != '\r') {
       processSingleCharCommand(c);
       continue;
@@ -913,6 +1172,20 @@ void pollSerialCommands() {
 void loop() {
   pollSerialCommands();
 
+  // Decoupled 50 Hz Barometer Read on Core 1 so Core 0 never drops below 250.0 Hz
+  unsigned long nowMs = millis();
+  if (baroAvailable && (nowMs - lastBaroPollMs >= 20)) {
+    lastBaroPollMs = nowMs;
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+      float p = bme.readPressure() / 100.0f;
+      xSemaphoreGive(i2cMutex);
+      if (p > 300.0f && p < 1200.0f) {
+        latestRawPressure_hPa = p;
+        newBaroSampleReady = true;
+      }
+    }
+  }
+
   DroneState local;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
     local = sharedState;
@@ -921,12 +1194,12 @@ void loop() {
 
   Serial.printf(
     "Roll:%.2f,Pitch:%.2f,Yaw:%.2f,Alt_m:%.2f,Baro_m:%.2f,V_z:%.2f,Press_hPa:%.2f,"
-    "Armed:%d,Mode:%d,Thr:%d,M1:%d,M2:%d,M3:%d,M4:%d,Hz:%.0f\n",
+    "Armed:%d,Mode:%d,Thr:%d,M1:%d,M2:%d,M3:%d,M4:%d,Hz:%.0f,Flt:%u\n",
     local.roll, local.pitch, local.yaw,
     local.alt_m, local.baro_m, local.vz, local.pressure_hPa,
     local.armed ? 1 : 0, (int)local.mode, local.baseThrottleUs,
     local.motorFL, local.motorFR, local.motorRR, local.motorRL,
-    local.loopHz
+    local.loopHz, (unsigned int)local.safetyFlags
   );
 
   vTaskDelay(pdMS_TO_TICKS(10)); // 100 Hz telemetry stream

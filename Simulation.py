@@ -621,6 +621,28 @@ def draw_stick_box(x, y, size, sx, sy, title, txt_sm):
     txt_sm.draw(x, y + size + 4, title, (175, 195, 220))
 
 
+def decode_safety_flags(flt):
+    flt = int(flt)
+    if flt == 0:
+        return "ALL SYSTEMS NOMINAL (250Hz TWDT + Failsafe Armed)", (90, 235, 145)
+    reasons = []
+    if flt & 0x01:
+        reasons.append("PREARM: Tilt > 10°")
+    if flt & 0x02:
+        reasons.append("PREARM: Gyro Motion")
+    if flt & 0x04:
+        reasons.append("PREARM: Throttle High")
+    if flt & 0x08:
+        reasons.append("FAILSAFE: Auto-Descent")
+    if flt & 0x10:
+        reasons.append("FAILSAFE: Link Disarm")
+    if flt & 0x20:
+        reasons.append("CUTOFF: Tilt > 60°")
+    if flt & 0x40:
+        reasons.append("I2C Bus Recovered")
+    return " | ".join(reasons), (255, 130, 80)
+
+
 def render_instrument_hud(txt_sm, txt_lg, width, height, state, drone, alt_history, baro_history, ps4, couple_hw):
     glMatrixMode(GL_PROJECTION)
     glPushMatrix()
@@ -634,26 +656,28 @@ def render_instrument_hud(txt_sm, txt_lg, width, height, state, drone, alt_histo
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
     # --- 1. Top Street Flight Telemetry Banner ---
-    draw_2d_rect(14, 12, VIEW_3D_W - 28, 72, (0.06, 0.07, 0.11, 0.88))
-    draw_2d_rect_outline(14, 12, VIEW_3D_W - 28, 72, (0.20, 0.55, 0.78, 0.7))
+    draw_2d_rect(14, 12, VIEW_3D_W - 28, 76, (0.06, 0.07, 0.11, 0.88))
+    draw_2d_rect_outline(14, 12, VIEW_3D_W - 28, 76, (0.20, 0.55, 0.78, 0.7))
 
     armed = int(state['armed']) == 1
     mode_str = "ALT-HOLD" if int(state['mode']) == 1 else "STABILIZE"
     arm_color = (255, 100, 75) if armed else (90, 225, 145)
     speed_mps = math.hypot(drone.vx, drone.vy)
+    flt_text, flt_col = decode_safety_flags(state.get('flt', 0))
 
-    txt_lg.draw(26, 20, f"{'ARMED (FLYING)' if armed else 'BENCH / PREVIEW'}  |  {mode_str}", arm_color)
+    txt_lg.draw(26, 18, f"{'ARMED (FLYING)' if armed else 'BENCH / PREVIEW'}  |  {mode_str}  |  {state['hz']:.0f} Hz", arm_color)
     txt_sm.draw(
-        400, 22,
+        460, 20,
         f"Street Pos: X={drone.x:+5.1f}m  Y={drone.y:+5.1f}m  Alt={drone.z:5.2f}m  Speed={speed_mps:4.1f}m/s",
         (130, 225, 255)
     )
     txt_sm.draw(
-        26, 52,
+        26, 44,
         f"Drone Roll:{drone.roll:+6.1f}° Pitch:{drone.pitch:+6.1f}° Yaw:{drone.yaw:+6.1f}°  |  "
         f"ESP32 IMU Roll:{state['roll']:+5.1f}° Pitch:{state['pitch']:+5.1f}° BaroAlt:{state['alt_m']:+4.2f}m",
         (215, 230, 245)
     )
+    txt_sm.draw(26, 65, f"SAFETY SUPERVISOR: {flt_text}", flt_col)
 
     # --- 2. Right-Side Instrument & PS4 Controller Panel ---
     panel_x = VIEW_3D_W + 6
@@ -798,7 +822,7 @@ def main():
         'roll': 0.0, 'pitch': 0.0, 'yaw': 0.0,
         'alt_m': 0.0, 'baro_m': 0.0, 'vz': 0.0, 'press_hpa': 1013.25,
         'armed': 0, 'mode': 0, 'thr': 1000,
-        'm1': 1000, 'm2': 1000, 'm3': 1000, 'm4': 1000, 'hz': 250.0
+        'm1': 1000, 'm2': 1000, 'm3': 1000, 'm4': 1000, 'hz': 250.0, 'flt': 0
     }
     alt_history = deque([0.0] * 180, maxlen=180)
     baro_history = deque([0.0] * 180, maxlen=180)
@@ -895,6 +919,7 @@ def main():
                     state['m3'] = parsed.get('M3', state['m3'])
                     state['m4'] = parsed.get('M4', state['m4'])
                     state['hz'] = parsed.get('Hz', state['hz'])
+                    state['flt'] = parsed.get('Flt', state['flt'])
 
         # 3. Step 6-DOF Street Flight Physics
         armed_flag = int(state['armed']) == 1
