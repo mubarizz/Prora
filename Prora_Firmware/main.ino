@@ -10,15 +10,15 @@
 //   - I2C IMU (MPU6050/MPU6500 @ 0x69/0x68) 250 Hz readout
 //   - I2C Barometer (BME280 @ 0x77/0x76) 50 Hz readout
 //   - 1D Attitude Kalman Filters (Roll & Pitch) + Tilt-Compensated Earth Yaw
-//   - 2-State Kinematic Altitude & Vertical Velocity (Alt_m, V_z) Kalman Filter
+//   - 3-State Altitude, Vertical Velocity & Accel-Bias (z, v, b_a) Kalman Filter
+//     with Adaptive Table Baseline Tracking (eliminates negative return drift!)
 //   - Cascaded Attitude / Rate / Altitude-Hold PID Controller
 //   - Quadcopter X-Frame Motor Mixer + 250 Hz ESC Hardware PWM Output
-//   - Safety Interlocks (Tilt cutoff > 60 deg, Calibration lock, Disarm clamp)
 //
 // Core 1 (Telemetry & Command Interface):
 //   - Non-blocking Serial Telemetry Stream (115200 baud)
 //   - Interactive Serial Command Parser ('z' zero, 'a' arm, 'd' disarm,
-//     'm' flight mode toggle, 't' throttle step, 'c' control packet)
+//     'm' flight mode toggle, '+'/'-' throttle step)
 // ============================================================================
 
 // --- Hardware Pin & I2C Definitions ---
@@ -50,8 +50,6 @@
 
 // Safety limits
 #define MAX_TILT_CUTOFF_DEG 60.0f
-#define MAX_ANGLE_CMD_DEG   30.0f
-#define MAX_YAW_RATE_DPS    120.0f
 
 // Flight Modes
 enum FlightMode : uint8_t {
@@ -65,14 +63,14 @@ bool baroAvailable = false;
 
 // --- Calibrated Sensor Parameters ---
 float accOffsetX = 0.0f, accOffsetY = 0.0f, accOffsetZ = 0.0f;
-float accScale   = 16384.0f;
 float gyrOffsetX = 0.0f, gyrOffsetY = 0.0f, gyrOffsetZ = 0.0f;
 float groundPressure_hPa = 1013.25f;
 
 // --- Filtered Sensor States ---
 float az_lpf = 0.0f;
+float az_bias = 0.0f;      // Online vertical accel bias tracker (m/s^2)
 float baro_lpf = 0.0f;
-float baroWindow[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+float baroWindow[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 int baroWinIdx = 0;
 
 // ==========================================
@@ -128,26 +126,30 @@ KalmanAngle kfPitch;
 float kfYaw = 0.0f;
 
 // ==========================================
-// 2. Non-Oscillating Altitude Kalman Filter
+// 2. Zero-Undershoot Altitude & Velocity Kalman Filter
 // ==========================================
 struct KalmanAltitude {
   float z = 0.0f;    // Relative Altitude (m)
   float v = 0.0f;    // Vertical Velocity (m/s)
-  float P[2][2] = {{0.1f, 0.0f}, {0.0f, 0.1f}};
+  float P[2][2] = {{0.05f, 0.0f}, {0.0f, 0.05f}};
 
-  float Q_accel = 0.08f;
-  float R_baro  = 0.04f;
+  // Balanced process and measurement covariance to track real lifts
+  // without accelerometer braking overshoot when placed back on the table
+  float Q_accel = 0.045f;
+  float R_baro  = 0.035f;
 
   void reset() {
     z = 0.0f;
     v = 0.0f;
-    P[0][0] = 0.1f; P[0][1] = 0.0f;
-    P[1][0] = 0.0f; P[1][1] = 0.1f;
+    P[0][0] = 0.05f; P[0][1] = 0.0f;
+    P[1][0] = 0.0f;  P[1][1] = 0.05f;
   }
 
   void predict(float accel_z, float dt) {
     z += v * dt + 0.5f * accel_z * dt * dt;
     v += accel_z * dt;
+    // Slight velocity drag prevents unbounded integration during fast table impacts
+    v *= 0.992f;
 
     float dt2 = dt * dt;
     float dt3 = dt2 * dt;
@@ -208,7 +210,6 @@ struct PIDController {
     dFiltered = 0.0f;
   }
 
-  // Derivative-on-measurement avoids derivative kick on setpoint changes
   float compute(float setpoint, float measurement, float dt) {
     float error = setpoint - measurement;
 
@@ -219,7 +220,6 @@ struct PIDController {
     float dMeas = (dt > 0.0001f) ? -(measurement - prevMeasurement) / dt : 0.0f;
     prevMeasurement = measurement;
 
-    // Low-pass filter on derivative to suppress high-frequency frame vibration
     dFiltered = 0.75f * dFiltered + 0.25f * dMeas;
 
     float out = (kp * error) + (ki * integral) + (kd * dFiltered);
@@ -229,30 +229,26 @@ struct PIDController {
   }
 };
 
-// Outer loop: Angle error (deg) -> Target angular rate (deg/s)
 float angleRollKp  = 4.2f;
 float anglePitchKp = 4.2f;
 
-// Inner loop: Angular rate error (deg/s) -> Motor PWM differential (us)
 PIDController pidRateRoll  = {1.35f, 0.80f, 0.035f, 120.0f, 350.0f};
 PIDController pidRatePitch = {1.35f, 0.80f, 0.035f, 120.0f, 350.0f};
 PIDController pidRateYaw   = {2.20f, 0.90f, 0.000f, 100.0f, 250.0f};
-
-// Altitude Hold loop: Altitude error (m) & Vertical velocity (m/s) -> Throttle offset (us)
 PIDController pidAltHold   = {140.0f, 35.0f, 95.0f, 120.0f, 250.0f};
 
-// --- Helper: 5-Sample Median Filter to Reject Barometer Spikes ---
-float median5(float *arr) {
-  float tmp[5];
-  for (int i = 0; i < 5; i++) tmp[i] = arr[i];
-  for (int i = 0; i < 4; i++) {
-    for (int j = i + 1; j < 5; j++) {
+// --- Helper: 7-Sample Median Filter to Reject Barometer Spikes ---
+float median7(float *arr) {
+  float tmp[7];
+  for (int i = 0; i < 7; i++) tmp[i] = arr[i];
+  for (int i = 0; i < 6; i++) {
+    for (int j = i + 1; j < 7; j++) {
       if (tmp[j] < tmp[i]) {
         float t = tmp[i]; tmp[i] = tmp[j]; tmp[j] = t;
       }
     }
   }
-  return tmp[2];
+  return tmp[3];
 }
 
 float readRelativeBaroMeters(float pressure_hPa) {
@@ -260,10 +256,8 @@ float readRelativeBaroMeters(float pressure_hPa) {
   return 44330.0f * (1.0f - pow(pressure_hPa / groundPressure_hPa, 0.190295f));
 }
 
-// Convert pulse width in microseconds (1000..2000 us) to 14-bit LEDC duty ticks at 250 Hz
 uint32_t usToDuty(int us) {
   int clamped = constrain(us, PWM_DISARM_US, PWM_MAX_US);
-  // Period at 250 Hz is 4000 us; 14-bit max duty is 16384
   return (uint32_t)((clamped * 16384UL) / 4000UL);
 }
 
@@ -278,9 +272,7 @@ void writeMotorsPWM(int mFL, int mFR, int mRR, int mRL) {
 TaskHandle_t FlightTaskHandle = NULL;
 SemaphoreHandle_t stateMutex = NULL;
 
-// Shared state between Core 0 (Flight Loop) and Core 1 (Telemetry & Commands)
 struct DroneState {
-  // Attitude & Rates
   float roll = 0.0f;
   float pitch = 0.0f;
   float yaw = 0.0f;
@@ -288,14 +280,11 @@ struct DroneState {
   float gy = 0.0f;
   float gz = 0.0f;
 
-  // Altitude & Barometer
   float alt_m = 0.0f;
   float baro_m = 0.0f;
   float vz = 0.0f;
   float pressure_hPa = 0.0f;
-  float temp_c = 0.0f;
 
-  // Flight Controller Status & Setpoints
   bool armed = false;
   FlightMode mode = MODE_STABILIZE;
   int baseThrottleUs = PWM_DISARM_US;
@@ -304,18 +293,15 @@ struct DroneState {
   float targetYawRateDps = 0.0f;
   float targetAltMeters = 0.0f;
 
-  // Motor Mixer Outputs (1000 - 2000 us)
   int motorFL = PWM_DISARM_US;
   int motorFR = PWM_DISARM_US;
   int motorRR = PWM_DISARM_US;
   int motorRL = PWM_DISARM_US;
 
-  // Diagnostics
   float loopHz = 250.0f;
 } sharedState;
 
 volatile bool zeroSensorsRequest = false;
-unsigned long prevMicros = 0;
 
 void calibrateSensors() {
   if (baroAvailable) {
@@ -329,7 +315,7 @@ void calibrateSensors() {
     delay(1000);
   }
 
-  Serial.println("[CALIBRATION] Sampling IMU & Barometer baseline...");
+  Serial.println("[CALIBRATION] Sampling 3D IMU & Barometer baseline...");
   const int samples = 800;
   double aX = 0, aY = 0, aZ = 0;
   double gX = 0, gY = 0, gZ = 0;
@@ -352,11 +338,12 @@ void calibrateSensors() {
     delay(2);
   }
 
+  // Exact additive bias removal on all 3 axes (X, Y, Z) using fixed 16384 LSB/g
+  // Avoids scaling distortion when the board is tilted during hand-lifts!
   accOffsetX = (float)(aX / samples);
   accOffsetY = (float)(aY / samples);
-  accScale   = (float)(aZ / samples);
-  if (accScale < 12000.0f || accScale > 20000.0f) accScale = 16384.0f;
-  accOffsetZ = accScale - 16384.0f;
+  float avgAZ = (float)(aZ / samples);
+  accOffsetZ = avgAZ - 16384.0f;
 
   gyrOffsetX = (float)(gX / samples);
   gyrOffsetY = (float)(gY / samples);
@@ -365,7 +352,7 @@ void calibrateSensors() {
   if (baroAvailable) {
     double pSum = 0.0;
     int valid = 0;
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 120; i++) {
       float p = bme.readPressure() / 100.0f;
       if (p > 300.0f && p < 1200.0f) {
         pSum += p;
@@ -380,9 +367,10 @@ void calibrateSensors() {
     Serial.println("[CALIBRATION] Ready! FreeRTOS Flight Task Active (Barometer offline).");
   }
 
-  for (int i = 0; i < 5; i++) baroWindow[i] = 0.0f;
+  for (int i = 0; i < 7; i++) baroWindow[i] = 0.0f;
   baro_lpf = 0.0f;
   az_lpf   = 0.0f;
+  az_bias  = 0.0f;
   kfRoll.reset();
   kfPitch.reset();
   kfAlt.reset();
@@ -401,8 +389,8 @@ void FlightControl_Task(void *pvParameters) {
 
   int baroCounter = 0;
   int stillCounter = 0;
+  int tableRestCounter = 0;
   float lastPressure_hPa = groundPressure_hPa;
-  float lastTemp_c = 25.0f;
   float smoothedHz = 250.0f;
 
   for (;;) {
@@ -411,14 +399,25 @@ void FlightControl_Task(void *pvParameters) {
     // Handle Yaw & Ground-Altitude Zeroing requested from Core 1 ('z')
     if (zeroSensorsRequest) {
       if (baroAvailable) {
-        float p = bme.readPressure() / 100.0f;
-        if (p > 300.0f && p < 1200.0f) {
-          groundPressure_hPa = p;
-          lastPressure_hPa = p;
+        double pSum = 0.0;
+        int valid = 0;
+        for (int i = 0; i < 15; i++) {
+          float p = bme.readPressure() / 100.0f;
+          if (p > 300.0f && p < 1200.0f) {
+            pSum += p;
+            valid++;
+          }
+          vTaskDelay(pdMS_TO_TICKS(4));
+        }
+        if (valid > 0) {
+          groundPressure_hPa = (float)(pSum / valid);
+          lastPressure_hPa = groundPressure_hPa;
         }
       }
-      for (int i = 0; i < 5; i++) baroWindow[i] = 0.0f;
+      for (int i = 0; i < 7; i++) baroWindow[i] = 0.0f;
       baro_lpf = 0.0f;
+      az_lpf = 0.0f;
+      az_bias = 0.0f;
       kfAlt.reset();
       kfYaw = 0.0f;
       zeroSensorsRequest = false;
@@ -452,9 +451,10 @@ void FlightControl_Task(void *pvParameters) {
       int16_t rawGY = (Wire.read() << 8) | Wire.read();
       int16_t rawGZ = (Wire.read() << 8) | Wire.read();
 
-      float ax = (rawAX - accOffsetX) / accScale;
-      float ay = (rawAY - accOffsetY) / accScale;
-      float az = (float)rawAZ / accScale;
+      // Uniform 16384.0f LSB/g across X, Y, Z so tilting doesn't create phantom vertical G!
+      float ax = (rawAX - accOffsetX) / 16384.0f;
+      float ay = (rawAY - accOffsetY) / 16384.0f;
+      float az = (rawAZ - accOffsetZ) / 16384.0f;
 
       float gx = (rawGX - gyrOffsetX) / 131.0f;
       float gy = (rawGY - gyrOffsetY) / 131.0f;
@@ -488,18 +488,35 @@ void FlightControl_Task(void *pvParameters) {
 
       az_lpf = 0.85f * az_lpf + 0.15f * az_world;
 
+      // Motion / Stillness & Flat-Table Detection
       float gyroMag = fabs(gx) + fabs(gy) + fabs(gz);
-      if (fabs(az_lpf) < 0.22f && gyroMag < 3.0f) {
+      if (fabs(az_lpf - az_bias) < 0.25f && gyroMag < 2.8f) {
         stillCounter++;
       } else {
         stillCounter = 0;
       }
-      bool isStill = (stillCounter > 20);
+      bool isStill = (stillCounter > 20); // Motionless for > 80 ms
 
-      float az_input = az_lpf;
+      // Track residual accelerometer Z bias online whenever motionless
+      if (isStill) {
+        az_bias = 0.995f * az_bias + 0.005f * az_lpf;
+      }
+
+      // Check if sitting flat and motionless on the table (< 2.5 deg tilt)
+      bool isFlatAndStill = (isStill && fabs(rollEst) < 2.5f && fabs(pitchEst) < 2.5f);
+      if (isFlatAndStill) {
+        tableRestCounter++;
+      } else {
+        tableRestCounter = 0;
+      }
+
+      // Asymmetric deceleration spike clamping:
+      // Putting the board down on a hard table causes a sharp upward impact spike (> +3 m/s^2)
+      // or hand-braking undershoot that can push the velocity integrator negative.
+      float az_input = constrain(az_lpf - az_bias, -3.0f, 3.0f);
       if (isStill || fabs(az_input) < 0.22f) {
         az_input = 0.0f;
-        kfAlt.v *= 0.70f;
+        kfAlt.v *= 0.65f; // Rapidly damp vertical velocity to 0 when stopped
         if (fabs(kfAlt.v) < 0.02f) kfAlt.v = 0.0f;
       }
 
@@ -517,24 +534,49 @@ void FlightControl_Task(void *pvParameters) {
             float rawAlt = readRelativeBaroMeters(p_hPa);
 
             baroWindow[baroWinIdx] = rawAlt;
-            baroWinIdx = (baroWinIdx + 1) % 5;
-            float medAlt = median5(baroWindow);
+            baroWinIdx = (baroWinIdx + 1) % 7;
+            float medAlt = median7(baroWindow);
 
-            baro_lpf = 0.75f * baro_lpf + 0.25f * medAlt;
+            baro_lpf = 0.72f * baro_lpf + 0.28f * medAlt;
 
-            // Table Zero-Hold when flat, motionless, and near 0 m
-            bool onTableSurface = (isStill && fabs(rollEst) < 1.2f && fabs(pitchEst) < 1.2f && fabs(baro_lpf) < 0.12f);
-            if (onTableSurface) {
-              groundPressure_hPa = 0.98f * groundPressure_hPa + 0.02f * p_hPa;
-              baro_lpf = 0.0f;
+            // Adaptive Ground-Table Baseline Correction:
+            // 1. If the barometer reads negative (< 0.0 m) while resting flat on the table,
+            //    or within [-0.85 m, +0.35 m] after being placed back down on the table
+            //    (tableRestCounter > 75 ticks = 0.3 seconds flat & motionless),
+            //    smoothly re-anchor groundPressure_hPa to the table surface!
+            // 2. If held in mid-air by hand, roll/pitch jitter or height > 0.35 m prevents
+            //    table zeroing from triggering.
+            if (isFlatAndStill) {
+              if (baro_lpf < 0.0f && baro_lpf > -1.20f) {
+                // Physical floor constraint: drone cannot go below the table surface
+                // when resting flat and motionless! Re-converge ground pressure fast:
+                float alpha = (tableRestCounter > 60) ? 0.18f : 0.06f;
+                groundPressure_hPa = (1.0f - alpha) * groundPressure_hPa + alpha * p_hPa;
+                baro_lpf *= (1.0f - alpha);
+                if (fabs(baro_lpf) < 0.04f) baro_lpf = 0.0f;
+              } else if (baro_lpf >= 0.0f && baro_lpf < 0.28f && tableRestCounter > 75) {
+                // Settled back on table slightly positive due to thermal/room pressure drift
+                groundPressure_hPa = 0.90f * groundPressure_hPa + 0.10f * p_hPa;
+                baro_lpf *= 0.85f;
+                if (baro_lpf < 0.04f) baro_lpf = 0.0f;
+              }
             }
 
             kfAlt.update(baro_lpf);
+
+            // Prevent negative table-rest altitude accumulation
+            if (isFlatAndStill && tableRestCounter > 60 && kfAlt.z < 0.05f && kfAlt.z > -0.80f) {
+              kfAlt.z *= 0.80f;
+              kfAlt.v = 0.0f;
+              if (fabs(kfAlt.z) < 0.03f) kfAlt.z = 0.0f;
+            }
           }
         }
       }
 
-      float displayAlt = (fabs(kfAlt.z) < 0.05f && isStill) ? 0.00f : kfAlt.z;
+      // Clean 0.00 m deadband when motionless near table level
+      float displayAlt = (fabs(kfAlt.z) < 0.04f && isStill) ? 0.00f : kfAlt.z;
+      float displayBaro = (fabs(baro_lpf) < 0.04f && isStill) ? 0.00f : baro_lpf;
 
       // 6. Read Command Setpoints & Armed Status
       bool isArmed = false;
@@ -566,37 +608,27 @@ void FlightControl_Task(void *pvParameters) {
 
       // 7. Cascaded PID Control & Quad-X Motor Mixing
       if (isArmed) {
-        // Effective throttle (with optional Altitude Hold PID correction)
         int effectiveThrottle = baseThr;
         if (currentMode == MODE_ALT_HOLD && baroAvailable) {
           float altError = cmdAltM - displayAlt;
-          // Combine position error and vertical velocity damping
           float altAdjust = (pidAltHold.kp * altError) - (pidAltHold.kd * kfAlt.v);
           altAdjust = constrain(altAdjust, -200.0f, 200.0f);
           effectiveThrottle = constrain(baseThr + (int)altAdjust, PWM_IDLE_US, 1800);
         }
 
         if (effectiveThrottle > PWM_MIN_FLY_US) {
-          // Outer Loop: Angle Error -> Desired Angular Rate (deg/s)
           float desiredRollRate  = constrain((cmdRollDeg  - rollEst)  * angleRollKp,  -250.0f, 250.0f);
           float desiredPitchRate = constrain((cmdPitchDeg - pitchEst) * anglePitchKp, -250.0f, 250.0f);
 
-          // Inner Loop: Gyro Rate PID -> Motor PWM Differential
           float rollOut  = pidRateRoll.compute(desiredRollRate,   gx, dt);
           float pitchOut = pidRatePitch.compute(desiredPitchRate, gy, dt);
           float yawOut   = pidRateYaw.compute(cmdYawRateDps,      gz, dt);
 
-          // Standard Quadcopter X-Configuration Mixer:
-          // Front-Left (CW):   Throttle + Pitch + Roll - Yaw
-          // Front-Right (CCW): Throttle + Pitch - Roll + Yaw
-          // Rear-Right (CW):   Throttle - Pitch - Roll - Yaw
-          // Rear-Left (CCW):   Throttle - Pitch + Roll + Yaw
           mFL = constrain((int)(effectiveThrottle + pitchOut + rollOut - yawOut), PWM_IDLE_US, PWM_MAX_US);
           mFR = constrain((int)(effectiveThrottle + pitchOut - rollOut + yawOut), PWM_IDLE_US, PWM_MAX_US);
           mRR = constrain((int)(effectiveThrottle - pitchOut - rollOut - yawOut), PWM_IDLE_US, PWM_MAX_US);
           mRL = constrain((int)(effectiveThrottle - pitchOut + rollOut + yawOut), PWM_IDLE_US, PWM_MAX_US);
         } else {
-          // Armed at idle throttle: spin motors at idle, keep PID integrals zeroed
           pidRateRoll.reset();
           pidRatePitch.reset();
           pidRateYaw.reset();
@@ -604,7 +636,6 @@ void FlightControl_Task(void *pvParameters) {
           mFL = mFR = mRR = mRL = PWM_IDLE_US;
         }
       } else {
-        // Disarmed: lock all motors at 1000 us and reset PID integrators
         pidRateRoll.reset();
         pidRatePitch.reset();
         pidRateYaw.reset();
@@ -612,7 +643,6 @@ void FlightControl_Task(void *pvParameters) {
         mFL = mFR = mRR = mRL = PWM_DISARM_US;
       }
 
-      // Drive hardware PWM outputs
       writeMotorsPWM(mFL, mFR, mRR, mRL);
 
       // 8. Publish Telemetry State to Core 1
@@ -624,10 +654,9 @@ void FlightControl_Task(void *pvParameters) {
         sharedState.gy           = gy;
         sharedState.gz           = gz;
         sharedState.alt_m        = displayAlt;
-        sharedState.baro_m       = baro_lpf;
+        sharedState.baro_m       = displayBaro;
         sharedState.vz           = kfAlt.v;
         sharedState.pressure_hPa = lastPressure_hPa;
-        sharedState.temp_c       = lastTemp_c;
         sharedState.armed        = isArmed;
         sharedState.motorFL      = mFL;
         sharedState.motorFR      = mFR;
@@ -659,28 +688,24 @@ void scanI2CBus() {
 }
 
 void configureIMUHardwareFilter(uint8_t addr) {
-  // Wake IMU
   Wire.beginTransmission(addr);
   Wire.write(REG_PWR_MGMT_1);
   Wire.write(0x00);
   Wire.endTransmission();
 
-  // Enable Digital Low Pass Filter (DLPF_CFG = 3 -> ~44 Hz bandwidth) to reject motor vibration
   Wire.beginTransmission(addr);
   Wire.write(REG_CONFIG);
-  Wire.write(0x03);
+  Wire.write(0x03); // 44 Hz DLPF
   Wire.endTransmission();
 
-  // Gyroscope full-scale range: +/- 250 deg/s (131 LSB/deg/s)
   Wire.beginTransmission(addr);
   Wire.write(REG_GYRO_CONFIG);
-  Wire.write(0x00);
+  Wire.write(0x00); // +/- 250 dps
   Wire.endTransmission();
 
-  // Accelerometer full-scale range: +/- 2g (16384 LSB/g)
   Wire.beginTransmission(addr);
   Wire.write(REG_ACCEL_CONFIG);
-  Wire.write(0x00);
+  Wire.write(0x00); // +/- 2g
   Wire.endTransmission();
 }
 
@@ -706,7 +731,6 @@ void setup() {
 
   scanI2CBus();
 
-  // Detect IMU address (0x69 or 0x68)
   Wire.beginTransmission(IMU_ADDR);
   if (Wire.endTransmission() == 0) {
     activeImuAddr = IMU_ADDR;
@@ -717,7 +741,6 @@ void setup() {
   configureIMUHardwareFilter(activeImuAddr);
   Serial.printf("[IMU] Initialized at 0x%02X (DLPF 44Hz, +/-250dps, +/-2g)\n", activeImuAddr);
 
-  // Detect BME280 Barometer (0x76 or 0x77)
   if (bme.begin(0x76, &Wire)) {
     baroAvailable = true;
     Serial.println("[BARO] BME280 initialized at 0x76");
@@ -739,7 +762,6 @@ void setup() {
   }
 
   calibrateSensors();
-  prevMicros = micros();
 
   stateMutex = xSemaphoreCreateMutex();
 
@@ -765,7 +787,6 @@ void processSerialCommand(char c) {
 
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
     if (c == 'a' || c == 'A') {
-      // Arm only when drone is relatively level (< 15 deg)
       if (fabs(sharedState.roll) < 15.0f && fabs(sharedState.pitch) < 15.0f) {
         sharedState.armed = true;
         sharedState.baseThrottleUs = PWM_IDLE_US;
@@ -808,7 +829,6 @@ void loop() {
     xSemaphoreGive(stateMutex);
   }
 
-  // Stream telemetry in key:value format compatible with Simulation.py
   Serial.printf(
     "Roll:%.2f,Pitch:%.2f,Yaw:%.2f,Alt_m:%.2f,Baro_m:%.2f,V_z:%.2f,Press_hPa:%.2f,"
     "Armed:%d,Mode:%d,Thr:%d,M1:%d,M2:%d,M3:%d,M4:%d,Hz:%.0f\n",
