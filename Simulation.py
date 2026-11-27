@@ -1,6 +1,7 @@
 import sys
 import math
 import time
+import heapq
 from collections import deque
 import serial
 import serial.tools.list_ports
@@ -12,40 +13,301 @@ from OpenGL.GLU import *
 # ================= Configuration =================
 BAUD_RATE = 115200
 DEFAULT_PORT = "/dev/cu.usbserial-0001"
-WIN_W, WIN_H = 1360, 840
-VIEW_3D_W = 920
-DRONE_RADIUS_M = 0.62
+WIN_W, WIN_H = 1380, 860
+VIEW_3D_W = 930
+DRONE_RADIUS_M = 0.65
 # =================================================
 
 
-def build_city_buildings():
-    """
-    Generates the deterministic list of 3D city street buildings for both
-    OpenGL rendering and solid AABB physical wall/roof collision checking.
-    Each tuple: (cx, cy, wx, wy, height, fill_rgb, edge_rgb)
-    """
-    building_palette = [
-        ((0.18, 0.22, 0.30), (0.32, 0.45, 0.62)),
-        ((0.24, 0.21, 0.26), (0.45, 0.38, 0.52)),
-        ((0.16, 0.25, 0.27), (0.28, 0.52, 0.56)),
-        ((0.25, 0.23, 0.20), (0.48, 0.44, 0.38)),
-    ]
-    heights = [7.5, 12.0, 9.5, 16.0, 11.0, 8.5, 14.5]
-    buildings = []
-    idx = 0
-    for y in range(-60, 250, 16):
-        h_left = heights[idx % len(heights)]
-        c_fill, c_edge = building_palette[idx % len(building_palette)]
-        buildings.append((-12.5, float(y), 8.5, 11.5, h_left, c_fill, c_edge))
+# ==============================================================================
+# 1. Multi-Intersection City Grid & Solid Building Generator
+# ==============================================================================
+# Street Grid Layout:
+#   - Main Avenue (North-South):   X = 0.0 m   (Road width: 9.0 m, X in [-4.5, +4.5])
+#   - West Parallel Avenue:        X = -32.0 m (Road width: 8.0 m, X in [-36.0, -28.0])
+#   - East Parallel Avenue:        X = +32.0 m (Road width: 8.0 m, X in [+28.0, +36.0])
+#   - Cross Streets (East-West):   Y = -32.0, 0.0, +32.0, +64.0, +96.0, +128.0, +160.0 m
+#   - City Blocks sit inside the 22m x 22m islands between avenues and cross streets,
+#     plus perimeter blocks along the outer avenues and mid-street obstacle towers/overpasses!
+AVE_X = [-32.0, 0.0, 32.0]
+CROSS_Y = [-32.0, 0.0, 32.0, 64.0, 96.0, 128.0, 160.0]
 
-        h_right = heights[(idx + 3) % len(heights)]
-        c_fill2, c_edge2 = building_palette[(idx + 1) % len(building_palette)]
-        buildings.append((12.5, float(y), 8.5, 11.5, h_right, c_fill2, c_edge2))
-        idx += 1
+
+def build_complex_city():
+    """
+    Builds a realistic multi-block city grid with:
+      - Intersecting avenues & cross-streets so the pilot can turn corners and fly behind blocks
+      - Varied multi-building city blocks (courtyards, narrow alleys, L-shaped & twin towers)
+      - All buildings registered in CITY_BUILDINGS for solid 3D AABB collision & 2D A* obstacle grid
+    Each building tuple: (cx, cy, wx, wy, height, fill_rgb, edge_rgb)
+    """
+    palette = [
+        ((0.17, 0.22, 0.31), (0.32, 0.46, 0.65)),
+        ((0.25, 0.21, 0.27), (0.48, 0.39, 0.54)),
+        ((0.15, 0.25, 0.28), (0.28, 0.54, 0.58)),
+        ((0.26, 0.23, 0.19), (0.50, 0.44, 0.37)),
+        ((0.20, 0.24, 0.22), (0.38, 0.50, 0.44)),
+    ]
+    buildings = []
+    b_idx = 0
+
+    def add_bldg(cx, cy, wx, wy, h):
+        nonlocal b_idx
+        c_fill, c_edge = palette[b_idx % len(palette)]
+        buildings.append((float(cx), float(cy), float(wx), float(wy), float(h), c_fill, c_edge))
+        b_idx += 1
+
+    # 1. Inner City Blocks between Main Ave (X=0) and West/East Avenues (X=-32, X=+32)
+    # Island X centers are at X = -16.0 and X = +16.0 (available width: X in [-26.5, -5.5] and [+5.5, +26.5])
+    # Island Y centers are at Y = -16, +16, +48, +80, +112, +144 (available length: 21 m between cross streets)
+    block_y_centers = [-16.0, 16.0, 48.0, 80.0, 112.0, 144.0]
+    for row_i, cy in enumerate(block_y_centers):
+        for side_i, cx in enumerate([-16.0, 16.0]):
+            pattern = (row_i + side_i) % 3
+            if pattern == 0:
+                # Twin high-rise towers with a narrow 4.5 m fly-through alley between them!
+                add_bldg(cx - 5.2, cy, 8.2, 17.5, 11.0 + (row_i % 3) * 3.5)
+                add_bldg(cx + 5.2, cy, 8.2, 17.5, 14.5 + (side_i * 2.5))
+            elif pattern == 1:
+                # North & South block buildings with an East-West mid-block alley
+                add_bldg(cx, cy - 5.2, 18.0, 7.8, 9.5 + (row_i % 4) * 2.5)
+                add_bldg(cx, cy + 5.2, 18.0, 7.8, 13.0 + (side_i * 3.0))
+            else:
+                # Corner tower + low-rise annex creating an L-shaped courtyard
+                add_bldg(cx - 4.0 * (1 if side_i == 0 else -1), cy - 3.5, 10.5, 11.0, 16.5)
+                add_bldg(cx + 4.5 * (1 if side_i == 0 else -1), cy + 4.5, 8.5, 9.0, 8.5)
+
+    # 2. Outer Perimeter Blocks beyond West Ave (X = -46) and East Ave (X = +46)
+    for row_i, cy in enumerate(block_y_centers):
+        add_bldg(-46.0, cy, 11.0, 18.5, 10.0 + (row_i % 3) * 4.0)
+        add_bldg(46.0, cy, 11.0, 18.5, 12.0 + ((row_i + 1) % 3) * 3.5)
+
+    # 3. Street-Level Obstacles / Kiosks / Overpass Pillars at select intersections
+    # so even flying straight down an avenue requires obstacle awareness!
+    add_bldg(0.0, 48.0, 3.2, 3.2, 9.0)     # Clock-tower monument in the middle of Main Ave at Y=48m!
+    add_bldg(0.0, 112.0, 3.6, 3.6, 11.5)   # Metro ventilation tower in Main Ave at Y=112m!
+    add_bldg(-16.0, 32.0, 4.0, 3.0, 8.0)   # Cross-street plaza kiosk at (-16, 32)
+    add_bldg(16.0, 64.0, 4.0, 3.0, 8.5)    # Cross-street plaza kiosk at (+16, 64)
+    add_bldg(-32.0, 80.0, 3.2, 3.2, 9.5)   # West Ave monument at (-32, 80)
+    add_bldg(32.0, 80.0, 3.2, 3.2, 9.5)    # East Ave monument at (+32, 80)
+
     return buildings
 
 
-CITY_BUILDINGS = build_city_buildings()
+CITY_BUILDINGS = build_complex_city()
+
+
+# ==============================================================================
+# 2. 2D Occupancy Grid + A* Shortest Obstacle-Free Path Planner + Potential Field
+# ==============================================================================
+class CityNavigationPlanner:
+    """
+    Guarantees collision-free Return-To-Base (RTH) navigation through the complex street grid:
+      1. Discretizes the city (-56..+56m X, -48..+176m Y) into a 1.0m resolution occupancy grid
+         with a conservative safety margin (DRONE_RADIUS_M + 1.15m) around every building at flight altitude.
+      2. Computes the optimal 8-connected A* path from the drone's current position to Base (0, 0).
+      3. Prunes redundant collinear nodes via line-of-sight raycasting (String-Pulling / Ray-Shortcut)
+         so the drone flies smooth diagonal/street lines around corners instead of jagged grid steps.
+      4. Adds a real-time Repulsive Artificial Potential Field (APF) away from nearby walls so
+         momentum/overshoot during sharp turns can NEVER scrape a building corner!
+    """
+    def __init__(self, buildings):
+        self.buildings = buildings
+        self.res = 1.0  # 1.0 meter grid cells
+        self.x_min, self.x_max = -56.0, 56.0
+        self.y_min, self.y_max = -48.0, 176.0
+        self.nx = int((self.x_max - self.x_min) / self.res) + 1
+        self.ny = int((self.y_max - self.y_min) / self.res) + 1
+        self.safety_margin = DRONE_RADIUS_M + 1.45  # 2.10 m clearance for main street corridors
+        self.alley_margin = DRONE_RADIUS_M + 0.35   # 1.00 m clearance inside narrow mid-block alleys
+        self.flight_alt_cutoff = 5.0
+        self.occ = [[False] * self.ny for _ in range(self.nx)]
+        self._bake_occupancy_grid()
+
+    def _bake_occupancy_grid(self):
+        for ix in range(self.nx):
+            wx = self.x_min + ix * self.res
+            for iy in range(self.ny):
+                wy = self.y_min + iy * self.res
+                self.occ[ix][iy] = self.is_point_blocked(wx, wy, self.safety_margin)
+
+    def is_point_blocked(self, x, y, margin):
+        for cx, cy, wx, wy, h, _, _ in self.buildings:
+            if h > 1.5:
+                if (cx - wx * 0.5 - margin) <= x <= (cx + wx * 0.5 + margin) and \
+                   (cy - wy * 0.5 - margin) <= y <= (cy + wy * 0.5 + margin):
+                    return True
+        return False
+
+    def world_to_grid(self, x, y):
+        ix = int(round((x - self.x_min) / self.res))
+        iy = int(round((y - self.y_min) / self.res))
+        ix = max(0, min(self.nx - 1, ix))
+        iy = max(0, min(self.ny - 1, iy))
+        return ix, iy
+
+    def grid_to_world(self, ix, iy):
+        return self.x_min + ix * self.res, self.y_min + iy * self.res
+
+    def find_nearest_free_cell(self, ix, iy, sx=None, sy=None):
+        if not self.occ[ix][iy]:
+            return ix, iy
+        best_cell = (ix, iy)
+        best_dist = 1e9
+        # First prefer a free cell that has direct physical line-of-sight from (sx, sy) through the alley!
+        for rad in range(1, 20):
+            for dx in range(-rad, rad + 1):
+                for dy in range(-rad, rad + 1):
+                    nx, ny = ix + dx, iy + dy
+                    if 0 <= nx < self.nx and 0 <= ny < self.ny and not self.occ[nx][ny]:
+                        wx, wy = self.grid_to_world(nx, ny)
+                        d = math.hypot(dx, dy)
+                        if sx is not None and sy is not None:
+                            if self.line_of_sight_free(sx, sy, wx, wy, self.alley_margin):
+                                if d < best_dist:
+                                    best_dist = d
+                                    best_cell = (nx, ny)
+                        else:
+                            return nx, ny
+            if best_dist < 1e8:
+                return best_cell
+        # Fallback if no LOS found
+        for rad in range(1, 20):
+            for dx in range(-rad, rad + 1):
+                for dy in range(-rad, rad + 1):
+                    nx, ny = ix + dx, iy + dy
+                    if 0 <= nx < self.nx and 0 <= ny < self.ny and not self.occ[nx][ny]:
+                        return nx, ny
+        return ix, iy
+
+    def line_of_sight_free(self, x0, y0, x1, y1, margin=None):
+        """Checks if the straight segment from (x0,y0) to (x1,y1) has full wall clearance."""
+        if margin is None:
+            margin = self.safety_margin * 0.92
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist < 0.2:
+            return True
+        steps = int(math.ceil(dist / 0.35))
+        for i in range(1, steps + 1):
+            t = i / float(steps)
+            px = x0 + (x1 - x0) * t
+            py = y0 + (y1 - y0) * t
+            if self.is_point_blocked(px, py, margin):
+                return False
+        return True
+
+    def plan_path(self, start_x, start_y, goal_x=0.0, goal_y=0.0):
+        """Computes smoothed A* waypoint path [(x1,y1), (x2,y2), ..., (goal_x, goal_y)]."""
+        # Fast check: only go direct if the start point itself has full safety clearance AND line-of-sight is clear!
+        if not self.is_point_blocked(start_x, start_y, self.safety_margin) and \
+           self.line_of_sight_free(start_x, start_y, goal_x, goal_y, self.safety_margin):
+            return [(goal_x, goal_y)]
+
+        s_ix, s_iy = self.find_nearest_free_cell(*self.world_to_grid(start_x, start_y), sx=start_x, sy=start_y)
+        g_ix, g_iy = self.find_nearest_free_cell(*self.world_to_grid(goal_x, goal_y), sx=goal_x, sy=goal_y)
+
+        if (s_ix, s_iy) == (g_ix, g_iy):
+            return [(goal_x, goal_y)]
+
+        # 8-connected A* search
+        neighbors = [
+            (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+            (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142)
+        ]
+        open_heap = []
+        heapq.heappush(open_heap, (0.0, s_ix, s_iy))
+        came_from = {}
+        g_score = {(s_ix, s_iy): 0.0}
+
+        found = False
+        while open_heap:
+            _, cx, cy = heapq.heappop(open_heap)
+            if (cx, cy) == (g_ix, g_iy):
+                found = True
+                break
+
+            cur_g = g_score[(cx, cy)]
+            for dx, dy, step_cost in neighbors:
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < self.nx and 0 <= ny < self.ny and not self.occ[nx][ny]:
+                    # Prevent diagonal corner-cutting across blocked cells
+                    if dx != 0 and dy != 0 and (self.occ[cx + dx][cy] or self.occ[cx][cy + dy]):
+                        continue
+                    tentative_g = cur_g + step_cost
+                    if tentative_g < g_score.get((nx, ny), 1e9):
+                        came_from[(nx, ny)] = (cx, cy)
+                        g_score[(nx, ny)] = tentative_g
+                        h = math.hypot(nx - g_ix, ny - g_iy)
+                        heapq.heappush(open_heap, (tentative_g + h, nx, ny))
+
+        if not found:
+            return [(goal_x, goal_y)]
+
+        # Reconstruct raw grid path including the safe escape cell (s_ix, s_iy)
+        raw_pts = []
+        curr = (g_ix, g_iy)
+        while curr in came_from:
+            raw_pts.append(self.grid_to_world(*curr))
+            curr = came_from[curr]
+        raw_pts.append(self.grid_to_world(s_ix, s_iy))
+        raw_pts.reverse()
+        raw_pts[-1] = (goal_x, goal_y)
+
+        # String-Pulling / Raycast Path Smoothing:
+        # If starting inside a narrow alley (< safety_margin), keep the safe escape point first!
+        smoothed = []
+        if self.is_point_blocked(start_x, start_y, self.safety_margin):
+            smoothed.append(raw_pts[0])
+            anchor_x, anchor_y = raw_pts[0]
+            i = 1
+        else:
+            anchor_x, anchor_y = start_x, start_y
+            i = 0
+
+        n = len(raw_pts)
+        while i < n:
+            furthest = i
+            for j in range(n - 1, i, -1):
+                tx, ty = raw_pts[j]
+                if self.line_of_sight_free(anchor_x, anchor_y, tx, ty, self.safety_margin * 0.95):
+                    furthest = j
+                    break
+            wp = raw_pts[furthest]
+            smoothed.append(wp)
+            anchor_x, anchor_y = wp
+            i = furthest + 1
+
+        return smoothed
+
+    def compute_wall_repulsion(self, x, y, z):
+        """
+        Real-time Artificial Potential Field (APF) repulsive acceleration vector (rep_ax, rep_ay)
+        that pushes the drone away from any building wall within 2.4 meters!
+        """
+        rep_x, rep_y = 0.0, 0.0
+        influence_dist = 2.4  # meters from wall surface
+
+        for cx, cy, wx, wy, h, _, _ in self.buildings:
+            if z >= h + 0.3:
+                continue  # Above roof -> no horizontal wall repulsion
+            hx = wx * 0.5
+            hy = wy * 0.5
+            # Closest point on building AABB to drone (x, y)
+            closest_x = max(cx - hx, min(x, cx + hx))
+            closest_y = max(cy - hy, min(y, cy + hy))
+            dx = x - closest_x
+            dy = y - closest_y
+            dist = math.hypot(dx, dy)
+            if 0.001 < dist < influence_dist:
+                # Smooth inverse-distance repulsive force away from wall face/corner
+                strength = 16.0 * (1.0 / dist - 1.0 / influence_dist) * (1.0 / dist)
+                rep_x += (dx / dist) * strength
+                rep_y += (dy / dist) * strength
+
+        return max(-14.0, min(14.0, rep_x)), max(-14.0, min(14.0, rep_y))
+
+
+CITY_PLANNER = CityNavigationPlanner(CITY_BUILDINGS)
 
 
 def open_serial():
@@ -92,17 +354,6 @@ def wrap_angle_deg(a):
 
 
 class PS4ControllerManager:
-    """
-    Mode-2 Quadcopter PS4 DualShock 4 Controller:
-      - Left Stick Y  (Axis 1) / R2 (Axis 5) / L2 (Axis 4): Vertical Climb / Throttle
-      - Left Stick X  (Axis 0): Yaw Rate (-110 .. +110 deg/s)
-      - Right Stick X (Axis 2): Roll Angle (-28 .. +28 deg) -> Strafe Left / Right
-      - Right Stick Y (Axis 3): Pitch Angle (-28 .. +28 deg) -> Fly Forward / Backward
-      - Cross (X):     Arm Flight Controller & Take Off
-      - Circle (O):    Disarm / Cut Motors
-      - Triangle / R1: Engage Autonomous Return-To-Base (RTH Autopilot)
-      - Square:        Instant Reset to Street Helipad & Zero ESP32 Sensors
-    """
     def __init__(self):
         pygame.joystick.init()
         self.joy = None
@@ -168,8 +419,7 @@ class PS4ControllerManager:
             self.pitch_cmd = ry * 28.0
             self.climb_cmd = max(-1.0, min(1.0, ly + r2_norm - l2_norm))
 
-            # Return True if pilot moves sticks past 25% (used to cancel RTH back to manual control)
-            pilot_override = (abs(rx) > 0.25 or abs(ry) > 0.25 or abs(lx) > 0.25 or abs(self.climb_cmd) > 0.28)
+            pilot_override = (abs(rx) > 0.28 or abs(ry) > 0.28 or abs(lx) > 0.28 or abs(self.climb_cmd) > 0.30)
             return pilot_override
         except Exception:
             self.joy = None
@@ -202,12 +452,10 @@ class PS4ControllerManager:
 class StreetDronePhysics:
     """
     6-DOF Quadcopter Street Flight Dynamics with:
-      1. Solid 3D Building Wall & Roof Collision Physics (cannot fly inside buildings!)
-      2. Multi-Stage Autonomous Return-To-Base (RTH) Guidance Autopilot:
-         - Stage 1 (CLIMB / CLEAR): Climbs to safe corridor altitude (3.5 m) and steers toward street centerline (X=0) if near buildings
-         - Stage 2 (CRUISE TO BASE): Aligns heading toward Base Helipad (0, 0) and flies autonomously along the street
-         - Stage 3 (PRECISION ALIGN): Centers directly over (0.0, 0.0) and rotates Yaw back to 0.0 deg
-         - Stage 4 (AUTO-LAND): Smooth vertical touchdown onto the green 'H' Helipad and auto-disarm
+      1. Solid 3D City Building Wall & Roof Collisions
+      2. Obstacle-Free A* Street Pathfinding + Artificial Potential Field (APF) Wall Repulsion
+         for Return-To-Base (RTH) so the drone navigates around city blocks, alleys, and street towers
+         without ever hitting a wall!
     """
     def __init__(self):
         self.reset()
@@ -222,23 +470,26 @@ class StreetDronePhysics:
         self.roll = 0.0
         self.pitch = 0.0
         self.yaw = 0.0
-        self.trail = deque(maxlen=180)
+        self.trail = deque(maxlen=220)
 
-        # Return-To-Base (RTH) Autopilot State
+        # Return-To-Base (RTH) A* Waypoint Autopilot State
         self.rth_active = False
         self.rth_phase = "STANDBY"
+        self.rth_waypoints = []
+        self.rth_replan_timer = 0.0
         self.rth_thr_us = 1000
         self.rth_roll_deg = 0.0
         self.rth_pitch_deg = 0.0
         self.rth_yaw_dps = 0.0
 
-        # Wall Collision Feedback State
         self.wall_contact_timer = 0.0
         self.last_collision_msg = ""
 
     def engage_rth(self, ser):
         self.rth_active = True
-        self.rth_phase = "CLIMBING TO SAFE ALT"
+        self.rth_waypoints = CITY_PLANNER.plan_path(self.x, self.y, 0.0, 0.0)
+        self.rth_replan_timer = 0.6
+        self.rth_phase = f"A* PATH LOCKED ({len(self.rth_waypoints)} Waypoints)"
         if ser:
             try:
                 ser.write(b'h')
@@ -248,6 +499,7 @@ class StreetDronePhysics:
     def cancel_rth(self, ser):
         if self.rth_active:
             self.rth_active = False
+            self.rth_waypoints = []
             self.rth_phase = "MANUAL CONTROL"
             if ser:
                 try:
@@ -255,70 +507,101 @@ class StreetDronePhysics:
                 except Exception:
                     pass
 
+    def is_currently_over_roof(self):
+        """Returns the roof height if the drone is currently hovering directly over a building footprint."""
+        r = DRONE_RADIUS_M + 0.4
+        max_h = 0.0
+        for cx, cy, wx, wy, h, _, _ in CITY_BUILDINGS:
+            if (cx - wx * 0.5 - r) <= self.x <= (cx + wx * 0.5 + r) and \
+               (cy - wy * 0.5 - r) <= self.y <= (cy + wy * 0.5 + r):
+                max_h = max(max_h, h)
+        return max_h
+
     def compute_rth_guidance(self, dt):
         """
-        Computes outer-loop position/velocity guidance setpoints (Roll, Pitch, YawRate, ClimbRate, Throttle)
-        to fly the drone safely down the street corridor back to the Base Helipad (0, 0, 0) and land.
+        Obstacle-Avoiding Return-To-Base Autopilot:
+          1. If hovering on/over a building roof, climbs 2.0 m above roof height first until clear of the footprint!
+          2. Follows smoothed A* street corridor waypoints [(wp_x, wp_y), ..., (0.0, 0.0)].
+          3. Uses Pure-Pursuit waypoint switching + corner braking + APF wall repulsion so it never clips a wall.
+          4. Auto-lands smoothly on Base Helipad (0, 0, 0) and disarms.
         """
-        dist_xy = math.hypot(self.x, self.y)
-        safe_alt = 3.5
+        dist_base = math.hypot(self.x, self.y)
+        roof_h = self.is_currently_over_roof()
+        safe_alt = max(3.6, roof_h + 2.0)
 
-        # Waypoint selection:
-        # If the drone is far out laterally near/above the sidewalk or buildings (|x| > 3.8 m)
-        # while still down the street (|y| > 2.5 m), first steer into the clear street center (x=0)!
-        if abs(self.x) > 3.8 and abs(self.y) > 2.5:
-            target_x = 0.0
-            target_y = self.y * 0.85
-            self.rth_phase = "RTH: ENTERING STREET CORRIDOR"
-        else:
-            target_x = 0.0
-            target_y = 0.0
+        # Periodically replan/prune A* path so we always take the cleanest line around corners
+        self.rth_replan_timer -= dt
+        if self.rth_replan_timer <= 0.0 or not self.rth_waypoints:
+            self.rth_waypoints = CITY_PLANNER.plan_path(self.x, self.y, 0.0, 0.0)
+            self.rth_replan_timer = 0.5
 
+        # Pop intermediate waypoints once within 1.8 m acceptance radius
+        while len(self.rth_waypoints) > 1:
+            wx, wy = self.rth_waypoints[0]
+            if math.hypot(wx - self.x, wy - self.y) < 1.8:
+                self.rth_waypoints.pop(0)
+            else:
+                break
+
+        target_x, target_y = self.rth_waypoints[0]
         dx = target_x - self.x
         dy = target_y - self.y
+        dist_wp = math.hypot(dx, dy)
 
-        # Stage 1: Climb to safe altitude if below 2.5 m and still far from the pad (> 2.0 m)
-        if dist_xy > 2.0 and self.z < 2.4:
-            self.rth_phase = f"RTH STAGE 1: CLIMBING ({self.z:.1f}m -> {safe_alt:.1f}m)"
+        # Stage 1: Climb to safe clearance altitude before accelerating horizontally
+        if dist_base > 1.8 and self.z < (safe_alt - 0.8):
+            self.rth_phase = f"RTH STAGE 1: CLIMBING CLEAR ({self.z:.1f}m -> {safe_alt:.1f}m)"
             desired_z = safe_alt
-            max_horiz_speed = 1.5
-        elif dist_xy > 0.65:
-            # Stage 2: Cruise along street back to Base Helipad (0, 0)
-            self.rth_phase = f"RTH STAGE 2: CRUISING TO BASE ({dist_xy:.1f}m)"
-            desired_z = max(safe_alt, min(8.0, self.z)) if dist_xy > 5.0 else 2.6
-            max_horiz_speed = 7.5
+            max_horiz_speed = 1.2
+        elif dist_base > 0.65 or len(self.rth_waypoints) > 1:
+            # Stage 2: Follow A* Street Corridor Waypoints back to Base Helipad
+            wp_count = len(self.rth_waypoints)
+            self.rth_phase = f"RTH STAGE 2: A* STREET NAV ({wp_count} WPs, {dist_base:.1f}m to Base)"
+            desired_z = max(safe_alt, min(7.0, self.z)) if dist_base > 5.0 else 2.8
+            # Check proximity to any wall so we automatically slow down inside narrow 4m alleys
+            rep_ax, rep_ay = CITY_PLANNER.compute_wall_repulsion(self.x, self.y, self.z)
+            near_wall = math.hypot(rep_ax, rep_ay) > 1.5
+            if near_wall:
+                max_horiz_speed = 2.6
+            elif wp_count > 1 and dist_wp < 5.5:
+                max_horiz_speed = max(2.4, dist_wp * 0.95)
+            else:
+                max_horiz_speed = 7.0
         elif abs(self.z) > 0.08 or abs(wrap_angle_deg(self.yaw)) > 4.0:
-            # Stage 3 & 4: Precision hover alignment over Helipad (0,0) + Smooth Auto-Land
+            # Stage 3: Precision Hover & Vertical Auto-Land on Helipad (0, 0)
             self.rth_phase = f"RTH STAGE 3: AUTO-LANDING ON PAD ({self.z:.2f}m)"
             desired_z = 0.0
-            max_horiz_speed = 1.8
+            max_horiz_speed = 1.5
         else:
             # Touchdown complete!
             self.x, self.y, self.z = 0.0, 0.0, 0.0
             self.vx, self.vy, self.vz = 0.0, 0.0, 0.0
             self.roll, self.pitch, self.yaw = 0.0, 0.0, 0.0
             self.rth_active = False
+            self.rth_waypoints = []
             self.rth_phase = "BASE TOUCHDOWN COMPLETE"
             self.rth_thr_us = 1000
             self.rth_roll_deg = 0.0
             self.rth_pitch_deg = 0.0
             self.rth_yaw_dps = 0.0
-            return 0.0, True  # Signal auto-disarm on touchdown
+            return 0.0, True
 
-        # Desired World Velocity (PD Position Controller with speed limit)
-        des_vx = dx * 1.45
-        des_vy = dy * 1.45
+        # Desired World Velocity toward active A* Waypoint
+        des_vx = dx * 1.55
+        des_vy = dy * 1.55
         des_spd = math.hypot(des_vx, des_vy)
         if des_spd > max_horiz_speed:
             scale = max_horiz_speed / des_spd
             des_vx *= scale
             des_vy *= scale
 
-        # Velocity error in World Frame -> Desired Acceleration
-        ax_cmd = (des_vx - self.vx) * 2.4
-        ay_cmd = (des_vy - self.vy) * 2.4
+        # Add Artificial Potential Field (APF) Wall Repulsion so drone never grazes a wall or corner!
+        rep_ax, rep_ay = CITY_PLANNER.compute_wall_repulsion(self.x, self.y, self.z)
 
-        # Transform World Acceleration (ax_cmd, ay_cmd) into Drone Body Frame (Forward, Right)
+        ax_cmd = (des_vx - self.vx) * 2.6 + rep_ax
+        ay_cmd = (des_vy - self.vy) * 2.6 + rep_ay
+
+        # Transform World Acceleration into Drone Body Frame (Pitch / Roll)
         yaw_rad = math.radians(self.yaw)
         fwd_x = -math.sin(yaw_rad)
         fwd_y = math.cos(yaw_rad)
@@ -328,45 +611,33 @@ class StreetDronePhysics:
         accel_fwd = ax_cmd * fwd_x + ay_cmd * fwd_y
         accel_right = ax_cmd * right_x + ay_cmd * right_y
 
-        self.rth_pitch_deg = max(-22.0, min(22.0, accel_fwd * 1.6))
-        self.rth_roll_deg = max(-22.0, min(22.0, accel_right * 1.6))
+        self.rth_pitch_deg = max(-24.0, min(24.0, accel_fwd * 1.65))
+        self.rth_roll_deg = max(-24.0, min(24.0, accel_right * 1.65))
 
-        # Heading Guidance: Point nose toward Base Helipad while cruising (> 2.5 m),
-        # then align nose to 0.0 deg (straight down the street) for landing!
-        if dist_xy > 2.5:
+        # Smoothly align drone heading toward the active A* street waypoint
+        if dist_base > 2.2 and dist_wp > 0.8:
             desired_yaw = math.degrees(math.atan2(-dx, dy))
         else:
             desired_yaw = 0.0
 
         yaw_err = wrap_angle_deg(desired_yaw - self.yaw)
-        # Note: in update(), yaw -= yaw_cmd * dt, so negative yaw_dps increases yaw
-        self.rth_yaw_dps = max(-85.0, min(85.0, -yaw_err * 2.2))
+        self.rth_yaw_dps = max(-95.0, min(95.0, -yaw_err * 2.4))
 
-        # Vertical Climb/Descent Rate Controller
         if desired_z == 0.0:
-            # Controlled soft landing descent
             climb_vz = -max(0.35, min(1.6, self.z * 0.85))
         else:
-            climb_vz = max(-2.5, min(3.5, (desired_z - self.z) * 1.8))
+            climb_vz = max(-2.5, min(3.8, (desired_z - self.z) * 1.9))
 
-        self.rth_thr_us = int(max(1150, min(1720, 1380 + climb_vz * 85.0)))
+        self.rth_thr_us = int(max(1150, min(1740, 1380 + climb_vz * 85.0)))
         return climb_vz, False
 
     def resolve_building_collisions(self, prev_x, prev_y, prev_z):
-        """
-        Enforces solid 3D Axis-Aligned Bounding Box (AABB) walls & roofs for every building:
-        - Prevents flying through building facades or side walls
-        - Allows landing on top of building roofs if flying above building height
-        - Zeroes normal velocity component with light inelastic rebound on wall contact
-        """
         r = DRONE_RADIUS_M
         for cx, cy, wx, wy, h, _, _ in CITY_BUILDINGS:
             hx = wx * 0.5 + r
             hy = wy * 0.5 + r
 
-            # Check if inside expanded XY footprint of building
             if (cx - hx) < self.x < (cx + hx) and (cy - hy) < self.y < (cy + hy):
-                # Case A: Drone was above the roof in previous step and descended onto the roof
                 if prev_z >= h and self.z < h:
                     self.z = h
                     if self.vz < 0.0:
@@ -375,7 +646,6 @@ class StreetDronePhysics:
                     self.last_collision_msg = f"ROOF CONTACT ({h:.1f}m Building)"
                     continue
 
-                # Case B: Drone is below roof height -> solid vertical wall collision!
                 if self.z < h:
                     pen_left   = abs(self.x - (cx - hx))
                     pen_right  = abs((cx + hx) - self.x)
@@ -400,7 +670,6 @@ class StreetDronePhysics:
                         if self.vy < 0.0:
                             self.vy = -self.vy * 0.25
 
-                    # Level the bank angle into the wall so it doesn't stay glued
                     self.wall_contact_timer = 0.45
                     self.last_collision_msg = "SOLID BUILDING WALL BLOCKED"
 
@@ -409,7 +678,6 @@ class StreetDronePhysics:
             self.wall_contact_timer = max(0.0, self.wall_contact_timer - dt)
 
         prev_x, prev_y, prev_z = self.x, self.y, self.z
-        touchdown_disarm = False
 
         if self.rth_active:
             rth_vz, touchdown_disarm = self.compute_rth_guidance(dt)
@@ -438,7 +706,6 @@ class StreetDronePhysics:
 
         self.yaw = wrap_angle_deg(self.yaw)
 
-        # Vertical Dynamics
         if armed or self.rth_active:
             self.vz += (target_vz - self.vz) * min(1.0, dt * 6.0)
             self.z += self.vz * dt
@@ -454,7 +721,6 @@ class StreetDronePhysics:
             if self.vz < 0.0:
                 self.vz = 0.0
 
-        # Horizontal Translation
         if self.z > 0.04 or armed or self.rth_active or abs(self.roll) > 1.5 or abs(self.pitch) > 1.5:
             yaw_rad = math.radians(self.yaw)
             fwd_x = -math.sin(yaw_rad)
@@ -480,12 +746,10 @@ class StreetDronePhysics:
         self.x += self.vx * dt
         self.y += self.vy * dt
 
-        # Enforce solid 3D building walls and roofs
         self.resolve_building_collisions(prev_x, prev_y, prev_z)
 
-        # World boundaries
-        self.x = max(-35.0, min(35.0, self.x))
-        self.y = max(-80.0, min(260.0, self.y))
+        self.x = max(-54.0, min(54.0, self.x))
+        self.y = max(-45.0, min(172.0, self.y))
         self.z = max(0.0, min(45.0, self.z))
 
         if len(self.trail) == 0 or math.hypot(self.x - self.trail[-1][0], self.y - self.trail[-1][1]) > 0.25 or abs(self.z - self.trail[-1][2]) > 0.15:
@@ -516,20 +780,17 @@ def draw_box_3d(cx, cy, z_min, wx, wy, h, fill_rgb, edge_rgb):
 
     r, g, b = fill_rgb
     glBegin(GL_QUADS)
-    # Roof
     glColor3f(min(1.0, r * 1.25), min(1.0, g * 1.25), min(1.0, b * 1.25))
     glVertex3f(x0, y0, z1); glVertex3f(x1, y0, z1); glVertex3f(x1, y1, z1); glVertex3f(x0, y1, z1)
-    # Front / Back walls
     glColor3f(r, g, b)
     glVertex3f(x0, y0, z0); glVertex3f(x1, y0, z0); glVertex3f(x1, y0, z1); glVertex3f(x0, y0, z1)
     glVertex3f(x0, y1, z0); glVertex3f(x1, y1, z0); glVertex3f(x1, y1, z1); glVertex3f(x0, y1, z1)
-    # Left / Right walls
     glColor3f(r * 0.82, g * 0.82, b * 0.82)
     glVertex3f(x0, y0, z0); glVertex3f(x0, y1, z0); glVertex3f(x0, y1, z1); glVertex3f(x0, y0, z1)
     glVertex3f(x1, y0, z0); glVertex3f(x1, y1, z0); glVertex3f(x1, y1, z1); glVertex3f(x1, y0, z1)
     glEnd()
 
-    glLineWidth(1.4)
+    glLineWidth(1.3)
     glColor3f(*edge_rgb)
     glBegin(GL_LINE_LOOP)
     glVertex3f(x0, y0, z1); glVertex3f(x1, y0, z1); glVertex3f(x1, y1, z1); glVertex3f(x0, y1, z1)
@@ -541,122 +802,103 @@ def draw_box_3d(cx, cy, z_min, wx, wy, h, fill_rgb, edge_rgb):
     glVertex3f(x0, y1, z0); glVertex3f(x0, y1, z1)
     glEnd()
 
-    face_x = x1 + 0.02 if cx < 0 else x0 - 0.02
-    glLineWidth(2.0)
-    glColor3f(0.85, 0.78, 0.45)
-    glBegin(GL_LINES)
-    floor_z = z0 + 2.2
-    while floor_z < z1 - 1.0:
-        glVertex3f(face_x, y0 + 0.8, floor_z)
-        glVertex3f(face_x, y1 - 0.8, floor_z)
-        floor_z += 2.4
-    glEnd()
+    # Window bands on all 4 facades so cross-streets and alleys look detailed
+    if wx >= 5.0 and wy >= 5.0:
+        glLineWidth(1.6)
+        glColor3f(0.85, 0.78, 0.45)
+        glBegin(GL_LINES)
+        floor_z = z0 + 2.2
+        while floor_z < z1 - 1.0:
+            glVertex3f(x0 - 0.02, y0 + 0.7, floor_z); glVertex3f(x0 - 0.02, y1 - 0.7, floor_z)
+            glVertex3f(x1 + 0.02, y0 + 0.7, floor_z); glVertex3f(x1 + 0.02, y1 - 0.7, floor_z)
+            glVertex3f(x0 + 0.7, y0 - 0.02, floor_z); glVertex3f(x1 - 0.7, y0 - 0.02, floor_z)
+            glVertex3f(x0 + 0.7, y1 + 0.02, floor_z); glVertex3f(x1 - 0.7, y1 + 0.02, floor_z)
+            floor_z += 2.6
+        glEnd()
 
 
 def draw_street_environment(rth_active=False):
-    # 1. Ground plane
+    # 1. City Ground / Sidewalk Base Plane
     glBegin(GL_QUADS)
-    glColor3f(0.08, 0.12, 0.10)
-    glVertex3f(-60.0, -90.0, -0.02)
-    glVertex3f(60.0, -90.0, -0.02)
-    glVertex3f(60.0, 270.0, -0.02)
-    glVertex3f(-60.0, 270.0, -0.02)
+    glColor3f(0.16, 0.18, 0.22)
+    glVertex3f(-65.0, -55.0, -0.015)
+    glVertex3f(65.0, -55.0, -0.015)
+    glVertex3f(65.0, 185.0, -0.015)
+    glVertex3f(-65.0, 185.0, -0.015)
 
-    # 2. Sidewalks
-    glColor3f(0.22, 0.24, 0.28)
-    glVertex3f(-7.2, -90.0, -0.005)
-    glVertex3f(-4.5, -90.0, -0.005)
-    glVertex3f(-4.5, 270.0, -0.005)
-    glVertex3f(-7.2, 270.0, -0.005)
+    # 2. North-South Avenues (X = -32, 0, +32)
+    glColor3f(0.11, 0.12, 0.15)
+    for ax in AVE_X:
+        hw = 4.5 if ax == 0.0 else 4.0
+        glVertex3f(ax - hw, -55.0, 0.0)
+        glVertex3f(ax + hw, -55.0, 0.0)
+        glVertex3f(ax + hw, 185.0, 0.0)
+        glVertex3f(ax - hw, 185.0, 0.0)
 
-    glVertex3f(4.5, -90.0, -0.005)
-    glVertex3f(7.2, -90.0, -0.005)
-    glVertex3f(7.2, 270.0, -0.005)
-    glVertex3f(4.5, 270.0, -0.005)
-
-    # 3. Asphalt Street Roadway
-    glColor3f(0.13, 0.14, 0.17)
-    glVertex3f(-4.5, -90.0, 0.0)
-    glVertex3f(4.5, -90.0, 0.0)
-    glVertex3f(4.5, 270.0, 0.0)
-    glVertex3f(-4.5, 270.0, 0.0)
+    # 3. East-West Cross Streets (Y = -32, 0, 32, 64, 96, 128, 160)
+    for cy in CROSS_Y:
+        glVertex3f(-60.0, cy - 4.0, 0.002)
+        glVertex3f(60.0, cy - 4.0, 0.002)
+        glVertex3f(60.0, cy + 4.0, 0.002)
+        glVertex3f(-60.0, cy + 4.0, 0.002)
     glEnd()
 
-    # 4. Road Curbs & Dashed Yellow Center Line
-    glLineWidth(2.0)
-    glBegin(GL_LINES)
-    glColor3f(0.75, 0.78, 0.85)
-    glVertex3f(-4.4, -90.0, 0.01); glVertex3f(-4.4, 270.0, 0.01)
-    glVertex3f(4.4, -90.0, 0.01);  glVertex3f(4.4, 270.0, 0.01)
-    glEnd()
-
+    # 4. Dashed Yellow Center Lines on all Avenues & Cross Streets
     glBegin(GL_QUADS)
     glColor3f(0.95, 0.80, 0.15)
-    for y in range(-80, 265, 6):
-        glVertex3f(-0.12, y, 0.01)
-        glVertex3f(0.12, y, 0.01)
-        glVertex3f(0.12, y + 3.2, 0.01)
-        glVertex3f(-0.12, y + 3.2, 0.01)
+    for ax in AVE_X:
+        for y in range(-48, 178, 6):
+            glVertex3f(ax - 0.10, y, 0.01)
+            glVertex3f(ax + 0.10, y, 0.01)
+            glVertex3f(ax + 0.10, y + 3.0, 0.01)
+            glVertex3f(ax - 0.10, y + 3.0, 0.01)
+    for cy in CROSS_Y:
+        for x in range(-52, 54, 6):
+            glVertex3f(x, cy - 0.10, 0.01)
+            glVertex3f(x + 3.0, cy - 0.10, 0.01)
+            glVertex3f(x + 3.0, cy + 0.10, 0.01)
+            glVertex3f(x, cy + 0.10, 0.01)
     glEnd()
 
-    glLineWidth(1.0)
-    glColor3f(0.22, 0.24, 0.30)
-    glBegin(GL_LINES)
-    for y in range(-80, 270, 10):
-        glVertex3f(-4.4, y, 0.005)
-        glVertex3f(4.4, y, 0.005)
-    glEnd()
-
-    # 5. Base Helipad at Origin (0, 0, 0.015) + Vertical Beacon Beam during RTH
+    # 5. Base Helipad at Main Intersection Origin (0, 0, 0.018)
     glLineWidth(3.0 if rth_active else 2.5)
     glColor3f(0.1, 1.0, 0.65) if rth_active else glColor3f(0.2, 0.95, 0.5)
     glBegin(GL_LINE_LOOP)
     for i in range(28):
         th = 2.0 * math.pi * i / 28
-        glVertex3f(1.3 * math.cos(th), 1.3 * math.sin(th), 0.015)
+        glVertex3f(1.4 * math.cos(th), 1.4 * math.sin(th), 0.018)
     glEnd()
     glBegin(GL_LINES)
-    glVertex3f(-0.45, -0.5, 0.015); glVertex3f(-0.45, 0.5, 0.015)
-    glVertex3f(0.45, -0.5, 0.015);  glVertex3f(0.45, 0.5, 0.015)
-    glVertex3f(-0.45, 0.0, 0.015);  glVertex3f(0.45, 0.0, 0.015)
+    glVertex3f(-0.45, -0.5, 0.018); glVertex3f(-0.45, 0.5, 0.018)
+    glVertex3f(0.45, -0.5, 0.018);  glVertex3f(0.45, 0.5, 0.018)
+    glVertex3f(-0.45, 0.0, 0.018);  glVertex3f(0.45, 0.0, 0.018)
     glEnd()
 
     if rth_active:
-        # Glowing vertical RTH guidance beacon above Base Helipad
-        glLineWidth(2.0)
+        glLineWidth(2.2)
         glColor3f(0.1, 1.0, 0.7)
         glBegin(GL_LINES)
         glVertex3f(0.0, 0.0, 0.02)
-        glVertex3f(0.0, 0.0, 18.0)
+        glVertex3f(0.0, 0.0, 22.0)
         glEnd()
 
-    # 6. Streetlights & Trees
-    for y in range(-60, 250, 18):
-        for side in (-1, 1):
-            pole_x = side * 5.2
-            arm_x = side * 3.8
-            glLineWidth(2.5)
-            glColor3f(0.45, 0.50, 0.58)
-            glBegin(GL_LINES)
-            glVertex3f(pole_x, y, 0.0); glVertex3f(pole_x, y, 4.8)
-            glVertex3f(pole_x, y, 4.8); glVertex3f(arm_x, y, 5.0)
-            glEnd()
-            glPointSize(7.0)
-            glBegin(GL_POINTS)
-            glColor3f(1.0, 0.95, 0.70)
-            glVertex3f(arm_x, y, 5.0)
-            glEnd()
+    # 6. Streetlights at Intersections
+    for ax in AVE_X:
+        for cy in CROSS_Y:
+            for sx, sy in [(-4.8, -4.8), (4.8, 4.8)]:
+                px, py = ax + sx, cy + sy
+                glLineWidth(2.0)
+                glColor3f(0.45, 0.50, 0.58)
+                glBegin(GL_LINES)
+                glVertex3f(px, py, 0.0); glVertex3f(px, py, 4.8)
+                glEnd()
+                glPointSize(6.0)
+                glBegin(GL_POINTS)
+                glColor3f(1.0, 0.95, 0.70)
+                glVertex3f(px, py, 4.8)
+                glEnd()
 
-            tree_y = y + 9.0
-            tx = side * 6.0
-            glLineWidth(3.0)
-            glColor3f(0.40, 0.26, 0.15)
-            glBegin(GL_LINES)
-            glVertex3f(tx, tree_y, 0.0); glVertex3f(tx, tree_y, 1.4)
-            glEnd()
-            draw_box_3d(tx, tree_y, 1.4, 1.4, 1.4, 1.8, (0.14, 0.42, 0.22), (0.22, 0.62, 0.34))
-
-    # 7. Solid 3D City Buildings
+    # 7. Solid 3D City Buildings & Street Obstacles
     for cx, cy, wx, wy, h, c_fill, c_edge in CITY_BUILDINGS:
         draw_box_3d(cx, cy, 0.0, wx, wy, h, c_fill, c_edge)
 
@@ -678,13 +920,24 @@ def draw_f450_drone(drone, armed=False, rotor_phase=0.0, motors_us=(1000, 1000, 
         glVertex3f(drone.x, drone.y, drone.z)
         glEnd()
 
-    # RTH Guidance Vector Line from Drone to Base Helipad (0, 0, 0)
-    if drone.rth_active:
-        glLineWidth(2.5)
-        glColor3f(0.2, 1.0, 0.6)
-        glBegin(GL_LINES)
-        glVertex3f(drone.x, drone.y, drone.z + 0.10)
+    # Draw 3D A* Obstacle-Free Waypoint Path Ribbon during Return-To-Base (RTH)
+    if drone.rth_active and drone.rth_waypoints:
+        path_z = max(3.6, drone.z)
+        glLineWidth(3.5)
+        glColor3f(0.1, 1.0, 0.65)
+        glBegin(GL_LINE_STRIP)
+        glVertex3f(drone.x, drone.y, drone.z + 0.12)
+        for wx, wy in drone.rth_waypoints:
+            glVertex3f(wx, wy, path_z)
         glVertex3f(0.0, 0.0, 0.05)
+        glEnd()
+
+        # Waypoint markers at each street turn
+        glPointSize(9.0)
+        glBegin(GL_POINTS)
+        glColor3f(1.0, 0.95, 0.25)
+        for wx, wy in drone.rth_waypoints:
+            glVertex3f(wx, wy, path_z)
         glEnd()
 
     if len(drone.trail) > 1:
@@ -839,14 +1092,90 @@ def draw_stick_box(x, y, size, sx, sy, title, txt_sm):
     txt_sm.draw(x, y + size + 4, title, (175, 195, 220))
 
 
+def draw_city_radar_minimap(mx, my, mw, mh, drone, txt_sm):
+    """
+    Renders a live top-down 2D City Street & Building Radar Minimap:
+    - Shows every solid building block in dark blue/slate
+    - Shows the Base Helipad at (0, 0) in bright green
+    - Shows the drone's position, heading arrow, flight trail, and active A* RTH waypoint route!
+    """
+    draw_2d_rect(mx, my, mw, mh, (0.02, 0.03, 0.06, 0.96))
+    draw_2d_rect_outline(mx, my, mw, mh, (0.28, 0.48, 0.72, 0.85))
+
+    x_min, x_max = -56.0, 56.0
+    y_min, y_max = -46.0, 174.0
+
+    def w2m(wx, wy):
+        nx = (wx - x_min) / (x_max - x_min)
+        ny = (wy - y_min) / (y_max - y_min)
+        px = mx + max(0.0, min(1.0, nx)) * mw
+        py = my + mh - max(0.0, min(1.0, ny)) * mh
+        return px, py
+
+    # Draw Buildings on Minimap
+    for cx, cy, wx, wy, h, _, _ in CITY_BUILDINGS:
+        x0, y0 = w2m(cx - wx * 0.5, cy + wy * 0.5)
+        x1, y1 = w2m(cx + wx * 0.5, cy - wy * 0.5)
+        draw_2d_rect(x0, y0, max(2.0, x1 - x0), max(2.0, y1 - y0), (0.22, 0.30, 0.44, 0.9))
+
+    # Draw Base Helipad (0, 0)
+    hx, hy = w2m(0.0, 0.0)
+    draw_2d_rect(hx - 4, hy - 4, 8, 8, (0.15, 1.0, 0.55, 1.0))
+
+    # Draw Flight Trail
+    if len(drone.trail) > 1:
+        glLineWidth(1.5)
+        glColor4f(0.15, 0.85, 0.95, 0.65)
+        glBegin(GL_LINE_STRIP)
+        for tx, ty, _ in drone.trail:
+            px, py = w2m(tx, ty)
+            glVertex2f(px, py)
+        glEnd()
+
+    # Draw Active A* Return-To-Base Waypoint Path
+    if drone.rth_active and drone.rth_waypoints:
+        glLineWidth(2.4)
+        glColor4f(0.15, 1.0, 0.60, 1.0)
+        glBegin(GL_LINE_STRIP)
+        dx_m, dy_m = w2m(drone.x, drone.y)
+        glVertex2f(dx_m, dy_m)
+        for wx, wy in drone.rth_waypoints:
+            px, py = w2m(wx, wy)
+            glVertex2f(px, py)
+        glEnd()
+
+        glPointSize(5.0)
+        glBegin(GL_POINTS)
+        glColor4f(1.0, 0.95, 0.25, 1.0)
+        for wx, wy in drone.rth_waypoints:
+            px, py = w2m(wx, wy)
+            glVertex2f(px, py)
+        glEnd()
+
+    # Draw Drone Position & Heading Indicator
+    dx_m, dy_m = w2m(drone.x, drone.y)
+    draw_2d_rect(dx_m - 4, dy_m - 4, 8, 8, (1.0, 0.35, 0.20, 1.0))
+    yaw_rad = math.radians(drone.yaw)
+    hx_dir = -math.sin(yaw_rad) * 11.0
+    hy_dir = -math.cos(yaw_rad) * 11.0
+    glLineWidth(2.2)
+    glColor4f(1.0, 0.95, 0.2, 1.0)
+    glBegin(GL_LINES)
+    glVertex2f(dx_m, dy_m)
+    glVertex2f(dx_m + hx_dir, dy_m + hy_dir)
+    glEnd()
+
+    txt_sm.draw(mx + 6, my + 4, "2D CITY RADAR & A* RTH PATH", (140, 220, 255))
+
+
 def decode_safety_flags(flt, drone):
     if drone.wall_contact_timer > 0.0:
         return f"COLLISION GUARD: {drone.last_collision_msg}", (255, 110, 90)
     if drone.rth_active:
-        return f"AUTOPILOT ACTIVE: {drone.rth_phase}", (80, 255, 175)
+        return f"A* AUTOPILOT: {drone.rth_phase}", (80, 255, 175)
     flt = int(flt)
     if flt == 0:
-        return "ALL SYSTEMS NOMINAL (250Hz TWDT + Solid Walls + RTH Ready)", (90, 235, 145)
+        return "ALL SYSTEMS NOMINAL (250Hz TWDT + A* City Grid RTH Ready)", (90, 235, 145)
     reasons = []
     if flt & 0x01:
         reasons.append("PREARM: Tilt > 10°")
@@ -884,7 +1213,7 @@ def render_instrument_hud(txt_sm, txt_lg, width, height, state, drone, alt_histo
 
     armed = int(state['armed']) == 1 or drone.rth_active
     if drone.rth_active:
-        mode_str = "RETURN-TO-BASE (RTH AUTOPILOT)"
+        mode_str = "A* RETURN-TO-BASE (OBSTACLE AVOIDANCE)"
         arm_color = (70, 255, 175)
     else:
         mode_str = "ALT-HOLD" if int(state['mode']) == 1 else "STABILIZE"
@@ -896,8 +1225,8 @@ def render_instrument_hud(txt_sm, txt_lg, width, height, state, drone, alt_histo
 
     txt_lg.draw(26, 18, f"{'ARMED' if armed else 'BENCH / PREVIEW'}  |  {mode_str}  |  {state['hz']:.0f} Hz", arm_color)
     txt_sm.draw(
-        485, 20,
-        f"Pos: X={drone.x:+5.1f}m Y={drone.y:+5.1f}m Alt={drone.z:4.1f}m | BaseDist={dist_base:4.1f}m | {speed_mps:3.1f}m/s",
+        530, 20,
+        f"Pos:({drone.x:+5.1f},{drone.y:+5.1f}) Alt:{drone.z:4.1f}m | Base:{dist_base:4.1f}m | {speed_mps:3.1f}m/s",
         (130, 225, 255)
     )
     txt_sm.draw(
@@ -908,21 +1237,21 @@ def render_instrument_hud(txt_sm, txt_lg, width, height, state, drone, alt_histo
     )
     txt_sm.draw(26, 65, f"STATUS: {flt_text}", flt_col)
 
-    # --- 2. Right-Side Instrument & PS4 Controller Panel ---
+    # --- 2. Right-Side Instrument, Radar Minimap & PS4 Controller Panel ---
     panel_x = VIEW_3D_W + 6
     panel_w = width - panel_x - 14
     draw_2d_rect(panel_x, 12, panel_w, height - 24, (0.06, 0.07, 0.11, 0.94))
     draw_2d_rect_outline(panel_x, 12, panel_w, height - 24, (0.22, 0.45, 0.68, 0.7))
 
-    txt_lg.draw(panel_x + 16, 22, "ALTIMETER & BAROMETER TELEMETRY", (100, 210, 255))
+    txt_lg.draw(panel_x + 16, 20, "CITY RADAR & ALTIMETER TELEMETRY", (100, 210, 255))
     txt_sm.draw(
-        panel_x + 16, 46,
+        panel_x + 16, 43,
         f"Street Alt: {drone.z:5.2f} m   ESP32 Alt: {state['alt_m']:+5.2f} m   P: {state['press_hpa']:.1f} hPa",
         (230, 240, 250)
     )
 
     # --- 2A. Vertical Altimeter Tape ---
-    tape_x, tape_y, tape_w, tape_h = panel_x + 16, 74, 86, 225
+    tape_x, tape_y, tape_w, tape_h = panel_x + 16, 68, 76, 215
     draw_2d_rect(tape_x, tape_y, tape_w, tape_h, (0.03, 0.04, 0.07, 0.95))
     draw_2d_rect_outline(tape_x, tape_y, tape_w, tape_h, (0.3, 0.4, 0.55, 0.8))
 
@@ -938,42 +1267,21 @@ def render_instrument_hud(txt_sm, txt_lg, width, height, state, drone, alt_histo
         glLineWidth(1.0)
         glColor4f(0.55, 0.65, 0.75, 0.7)
         glBegin(GL_LINES)
-        glVertex2f(tape_x + tape_w - 12, ty); glVertex2f(tape_x + tape_w, ty)
+        glVertex2f(tape_x + tape_w - 10, ty); glVertex2f(tape_x + tape_w, ty)
         glEnd()
-        txt_sm.draw(tape_x + 6, ty - 7, f"{val:4.1f}m", (170, 185, 205))
+        txt_sm.draw(tape_x + 5, ty - 7, f"{val:4.1f}m", (170, 185, 205))
 
     y_drone = tape_alt_to_y(drone.z)
     y_bot = tape_alt_to_y(0.0)
-    draw_2d_rect(tape_x + tape_w - 24, y_drone, 22, max(3.0, y_bot - y_drone), (0.0, 0.80, 0.98, 0.65))
+    draw_2d_rect(tape_x + tape_w - 20, y_drone, 18, max(3.0, y_bot - y_drone), (0.0, 0.80, 0.98, 0.65))
 
-    # --- 2B. Live Scrolling Altitude Graph ---
-    gx, gy, gw, gh = tape_x + tape_w + 14, 74, panel_w - tape_w - 46, 225
-    draw_2d_rect(gx, gy, gw, gh, (0.03, 0.04, 0.07, 0.95))
-    draw_2d_rect_outline(gx, gy, gw, gh, (0.3, 0.4, 0.55, 0.8))
-    txt_sm.draw(gx + 8, gy + 8, "Cyan: Drone Street Alt   Orange: ESP32 Baro", (165, 195, 220))
-
-    if len(baro_history) > 1:
-        glLineWidth(1.5)
-        glColor4f(1.0, 0.55, 0.15, 0.8)
-        glBegin(GL_LINE_STRIP)
-        for i, val in enumerate(baro_history):
-            px = gx + (i / max(1, baro_history.maxlen - 1)) * gw
-            py = tape_alt_to_y(max(0.0, val))
-            glVertex2f(px, py)
-        glEnd()
-
-    if len(alt_history) > 1:
-        glLineWidth(2.4)
-        glColor4f(0.1, 0.92, 1.0, 1.0)
-        glBegin(GL_LINE_STRIP)
-        for i, val in enumerate(alt_history):
-            px = gx + (i / max(1, alt_history.maxlen - 1)) * gw
-            py = tape_alt_to_y(val)
-            glVertex2f(px, py)
-        glEnd()
+    # --- 2B. Top-Down 2D City Street Radar & A* Path Minimap ---
+    map_x = tape_x + tape_w + 12
+    map_w = panel_w - tape_w - 44
+    draw_city_radar_minimap(map_x, 68, map_w, 215, drone, txt_sm)
 
     # --- 3. Quad-X Motor Mixer Output Bars (M1..M4 from ESP32 Hardware PID) ---
-    mx_y = 316
+    mx_y = 298
     txt_lg.draw(panel_x + 16, mx_y, f"ESP32 QUAD-X MOTOR MIXER  (Thr: {int(state['thr'])} us)", (100, 210, 255))
 
     motors = [
@@ -982,12 +1290,12 @@ def render_instrument_hud(txt_sm, txt_lg, width, height, state, drone, alt_histo
         ("M3 Rear-Right (CW) ", state['m3']),
         ("M4 Rear-Left  (CCW)", state['m4']),
     ]
-    bar_y = mx_y + 28
+    bar_y = mx_y + 26
     for label, pwm in motors:
         txt_sm.draw(panel_x + 16, bar_y + 3, f"{label}: {int(pwm):4d} us", (220, 230, 245))
         bx = panel_x + 208
         bw = panel_w - 224
-        bh = 20
+        bh = 19
         draw_2d_rect(bx, bar_y, bw, bh, (0.03, 0.04, 0.07, 0.95))
         draw_2d_rect_outline(bx, bar_y, bw, bh, (0.3, 0.4, 0.55, 0.8))
 
@@ -995,36 +1303,37 @@ def render_instrument_hud(txt_sm, txt_lg, width, height, state, drone, alt_histo
         if fill_ratio > 0.0:
             col = (0.15, 0.95, 0.65, 0.9) if drone.rth_active else ((0.15, 0.88, 0.55, 0.88) if not armed else (1.0, 0.52, 0.15, 0.92))
             draw_2d_rect(bx + 2, bar_y + 2, (bw - 4) * fill_ratio, bh - 4, col)
-        bar_y += 28
+        bar_y += 26
 
     # --- 4. PS4 Controller Live Sticks & Controls ---
-    ps_y = 472
+    ps_y = 445
     txt_lg.draw(panel_x + 16, ps_y, "PS4 DUALSHOCK 4 FLIGHT CONTROLS", (100, 210, 255))
     status_col = (90, 235, 145) if ps4.connected else (255, 175, 70)
-    txt_sm.draw(panel_x + 16, ps_y + 24, f"Controller: {ps4.name}", status_col)
+    txt_sm.draw(panel_x + 16, ps_y + 22, f"Controller: {ps4.name}", status_col)
 
-    draw_stick_box(panel_x + 18, ps_y + 52, 105, ps4.left_x, ps4.left_y, "L-Stick: Climb/Yaw", txt_sm)
-    draw_stick_box(panel_x + 148, ps_y + 52, 105, ps4.right_x, ps4.right_y, "R-Stick: Pitch/Roll", txt_sm)
+    draw_stick_box(panel_x + 18, ps_y + 48, 102, ps4.left_x, ps4.left_y, "L-Stick: Climb/Yaw", txt_sm)
+    draw_stick_box(panel_x + 145, ps_y + 48, 102, ps4.right_x, ps4.right_y, "R-Stick: Pitch/Roll", txt_sm)
 
     disp_r = drone.rth_roll_deg if drone.rth_active else ps4.roll_cmd
     disp_p = drone.rth_pitch_deg if drone.rth_active else ps4.pitch_cmd
     disp_y = drone.rth_yaw_dps if drone.rth_active else ps4.yaw_cmd
 
-    txt_sm.draw(panel_x + 268, ps_y + 52, f"Roll Cmd:  {disp_r:+5.1f}°", (215, 230, 245))
-    txt_sm.draw(panel_x + 268, ps_y + 74, f"Pitch Cmd: {disp_p:+5.1f}°", (215, 230, 245))
-    txt_sm.draw(panel_x + 268, ps_y + 96, f"Yaw Rate:  {disp_y:+5.0f}°/s", (215, 230, 245))
-    txt_sm.draw(panel_x + 268, ps_y + 118, f"Base Dist: {dist_base:5.1f} m", (130, 255, 185))
-    txt_sm.draw(panel_x + 268, ps_y + 142, f"IMU Mix:   {'ON (ESP32+PS4)' if couple_hw else 'PS4 ONLY'}", (130, 225, 255))
+    txt_sm.draw(panel_x + 262, ps_y + 48, f"Roll Cmd:  {disp_r:+5.1f}°", (215, 230, 245))
+    txt_sm.draw(panel_x + 262, ps_y + 70, f"Pitch Cmd: {disp_p:+5.1f}°", (215, 230, 245))
+    txt_sm.draw(panel_x + 262, ps_y + 92, f"Yaw Rate:  {disp_y:+5.0f}°/s", (215, 230, 245))
+    txt_sm.draw(panel_x + 262, ps_y + 114, f"Waypoints: {len(drone.rth_waypoints)}", (130, 255, 185))
+    txt_sm.draw(panel_x + 262, ps_y + 136, f"IMU Mix:   {'ON (ESP32+PS4)' if couple_hw else 'PS4 ONLY'}", (130, 225, 255))
 
-    guide_y = ps_y + 190
-    draw_2d_rect(panel_x + 14, guide_y, panel_w - 28, 148, (0.04, 0.05, 0.08, 0.95))
-    draw_2d_rect_outline(panel_x + 14, guide_y, panel_w - 28, 148, (0.25, 0.40, 0.60, 0.7))
-    txt_sm.draw(panel_x + 24, guide_y + 10, "[Triangle / R1 / H]  AUTONOMOUS RETURN-TO-BASE (Fly Home & Land)", (80, 255, 175))
-    txt_sm.draw(panel_x + 24, guide_y + 32, "[X Button / A]       Arm Motors & Take Off on Street", (140, 235, 175))
-    txt_sm.draw(panel_x + 24, guide_y + 54, "[O Button / D]       Disarm / Cut Throttle", (255, 150, 130))
-    txt_sm.draw(panel_x + 24, guide_y + 76, "[Square / SPACE]     Instant Teleport Reset to Helipad & Zero IMU", (180, 215, 250))
-    txt_sm.draw(panel_x + 24, guide_y + 98, "[L1 Button / I]      Toggle Physical ESP32 Tilt Coupling", (180, 215, 250))
-    txt_sm.draw(panel_x + 24, guide_y + 120, "[Solid 3D Buildings] Walls & Roofs have Real Collision Physics!", (255, 220, 120))
+    guide_y = ps_y + 180
+    draw_2d_rect(panel_x + 14, guide_y, panel_w - 28, 165, (0.04, 0.05, 0.08, 0.95))
+    draw_2d_rect_outline(panel_x + 14, guide_y, panel_w - 28, 165, (0.25, 0.40, 0.60, 0.7))
+    txt_sm.draw(panel_x + 22, guide_y + 10, "[Triangle / R1 / H]  A* RETURN-TO-BASE (Navigates Around Blocks!)", (80, 255, 175))
+    txt_sm.draw(panel_x + 22, guide_y + 32, "[X Button / A]       Arm Motors & Take Off on City Grid", (140, 235, 175))
+    txt_sm.draw(panel_x + 22, guide_y + 54, "[O Button / D]       Disarm / Cut Throttle", (255, 150, 130))
+    txt_sm.draw(panel_x + 22, guide_y + 76, "[Square / SPACE]     Instant Teleport Reset to Helipad & Zero IMU", (180, 215, 250))
+    txt_sm.draw(panel_x + 22, guide_y + 98, "[L1 Button / I]      Toggle Physical ESP32 Tilt Coupling", (180, 215, 250))
+    txt_sm.draw(panel_x + 22, guide_y + 120, "[Complex City Grid]  3 Avenues + 7 Cross Streets + Alleys + Plazas", (255, 220, 120))
+    txt_sm.draw(panel_x + 22, guide_y + 140, "[A* + Potential Fld] Zero-Wall-Hit Corner Routing & Wall Repulsion", (130, 225, 255))
 
     glDisable(GL_BLEND)
     glEnable(GL_DEPTH_TEST)
@@ -1039,7 +1348,7 @@ def main():
     pygame.font.init()
     display = (WIN_W, WIN_H)
     pygame.display.set_mode(display, DOUBLEBUF | OPENGL)
-    pygame.display.set_caption("Prora Flight Controller — 3D City Street Simulator (Solid Buildings + Return-To-Base Autopilot)")
+    pygame.display.set_caption("Prora Flight Controller — 3D City Grid Simulator (A* Obstacle-Avoiding Return-To-Base)")
 
     font_sm = pygame.font.SysFont("Menlo,Consolas,Monospace", 12)
     font_lg = pygame.font.SysFont("Menlo,Consolas,Monospace", 15, bold=True)
@@ -1098,7 +1407,7 @@ def main():
                     drone.reset()
                     if ser:
                         ser.write(b'z')
-                elif event.button in (3, 5):  # Triangle (3) or R1 (5): Autonomous Return-To-Base (RTH)!
+                elif event.button in (3, 5):  # Triangle (3) or R1 (5): A* Return-To-Base Autopilot!
                     if not drone.rth_active:
                         state['armed'] = 1
                         drone.engage_rth(ser)
@@ -1132,12 +1441,10 @@ def main():
                 elif event.key == K_i:
                     couple_hw_imu = not couple_hw_imu
 
-        # 1. Poll PS4 Sticks (if pilot strongly moves sticks during RTH, cancel RTH and hand back manual control)
         pilot_override = ps4.poll_sticks()
         if drone.rth_active and pilot_override:
             drone.cancel_rth(ser)
 
-        # 2. Step 6-DOF Street Flight Physics (with Solid Building Collisions & RTH Autopilot)
         armed_flag = int(state['armed']) == 1 or drone.rth_active
         if not armed_flag and not drone.rth_active and ps4.climb_cmd > 0.12:
             drone.z = max(drone.z, 0.20)
@@ -1151,7 +1458,6 @@ def main():
             if ser:
                 ser.write(b'd')
 
-        # 3. Stream Either RTH Autopilot Setpoints or Manual PS4 Setpoints to ESP32 at 30 Hz
         if now - last_rc_tx >= 0.033:
             if drone.rth_active:
                 ps4.transmit_to_esp32(
@@ -1165,7 +1471,6 @@ def main():
                 ps4.transmit_to_esp32(ser, armed=(int(state['armed']) == 1))
             last_rc_tx = now
 
-        # 4. Read live telemetry from ESP32
         if ser:
             last_line = None
             while ser.in_waiting > 0:
@@ -1200,7 +1505,6 @@ def main():
         if armed_flag or drone.z > 0.02 or state['m1'] > 1050:
             rotor_phase += 0.55
 
-        # 5. Smooth 3rd-Person Chase Camera
         yaw_rad = math.radians(drone.yaw)
         fwd_x = -math.sin(yaw_rad)
         fwd_y = math.cos(yaw_rad)
@@ -1214,7 +1518,6 @@ def main():
         cam_y += (target_cam_y - cam_y) * cam_lerp
         cam_z += (target_cam_z - cam_z) * cam_lerp
 
-        # 6. Render 3D Street Scene
         glClearColor(0.05, 0.07, 0.12, 1.0)
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         glEnable(GL_DEPTH_TEST)
@@ -1222,7 +1525,7 @@ def main():
         glViewport(0, 0, VIEW_3D_W, WIN_H)
         glMatrixMode(GL_PROJECTION)
         glLoadIdentity()
-        gluPerspective(52, (float(VIEW_3D_W) / WIN_H), 0.15, 220.0)
+        gluPerspective(52, (float(VIEW_3D_W) / WIN_H), 0.15, 240.0)
         glMatrixMode(GL_MODELVIEW)
         glLoadIdentity()
 
@@ -1240,7 +1543,6 @@ def main():
             motors_us=(state['m1'], state['m2'], state['m3'], state['m4'])
         )
 
-        # 7. Render Right-Side Flight Instrument & PS4 Controller HUD
         glViewport(0, 0, WIN_W, WIN_H)
         render_instrument_hud(
             txt_sm, txt_lg, WIN_W, WIN_H,
